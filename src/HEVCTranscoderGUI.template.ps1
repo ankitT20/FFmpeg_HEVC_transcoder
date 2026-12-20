@@ -296,6 +296,7 @@ function Invoke-FfmpegProcess {
     $sync.TotalSeconds = $totalSeconds
     $sync.DoneSeconds = 0
     $sync.Speed = ""
+    $sync.Fps = 0.0
 
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $sync.FfmpegPath
@@ -314,6 +315,8 @@ function Invoke-FfmpegProcess {
             $sync.DoneSeconds = [double]$matches[1] / 1000000
         } elseif ($line -match "^speed=\s*([\d.]+)x") {
             $sync.Speed = $matches[1]
+        } elseif ($line -match "^fps=([\d.]+)") {
+            $sync.Fps = [double]$matches[1]
         }
     }
     $process.WaitForExit()
@@ -600,12 +603,14 @@ function Invoke-MergeJob {
     try {
         $plans = $request.Plans
         $outputFilenames = @()
+        # The window timer shows the total time left from these counters (below the Cancel button)
+        $sync.MergeProgress = New-MergeProgress -plans $plans
         for ($i = 0; $i -lt $plans.Count; $i++) {
             $sync.MergeFileText = ""
             if ($plans.Count -gt 1) {
                 $sync.MergeFileText = "File $($i + 1) of $($plans.Count): "
             }
-            $result = Invoke-MergeGroup -plan $plans[$i] -options $request.Options
+            $result = Invoke-MergeGroup -plan $plans[$i] -options $request.Options -progress $sync.MergeProgress
             Write-JobLog $result.Message
             if ($result.Status -ne "Done") {
                 $sync.Result = $result
@@ -646,7 +651,9 @@ $JOB_FUNCTIONS = @(
     "Get-MergePartCommands", "Test-MergeNeedsScaling", "Get-VideoFilter", "Get-VideoEncoderArgs", "Get-CpuPixelFormat",
     "Get-InputArgs", "Get-AtempoFilter", "Get-HevcParameterSets", "Test-Utf8File", "Write-MergedSubtitles", "Read-VttFile",
     "ConvertTo-VttMilliseconds", "Format-VttTime", "Write-MergeTextFile", "Write-MergeChapters", "Get-MergeJoinCommand",
-    "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Remove-MergeParts", "Format-VideoCount"
+    "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Remove-MergeParts", "Format-VideoCount",
+    "Format-Duration", "Test-MergePartDone", "Get-MergePartWorkSeconds", "Get-MergePartWorkLeft", "New-MergeProgress",
+    "Start-MergeWork", "Complete-MergeWork", "Get-MergeSecondsLeft"
 )
 
 # Starts background work: runs $jobFunction -request $request in a new runspace
@@ -655,7 +662,8 @@ function Start-BackgroundJob {
     param (
         [string]$jobFunction,
         [hashtable]$request,
-        [scriptblock]$onFinished
+        [scriptblock]$onFinished,
+        [bool]$recordGraph = $false  # $true for an encode or merge: the graphs show it (Add-GraphSample)
     )
     $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     foreach ($functionName in $JOB_FUNCTIONS) {
@@ -671,9 +679,14 @@ function Start-BackgroundJob {
     $sync.CancelRequested = $false
     $sync.StepText = ""
     $sync.MergeFileText = ""
+    $sync.MergeProgress = $null
     $sync.DoneSeconds = 0
     $sync.TotalSeconds = 0
     $sync.Speed = ""
+    $sync.Fps = 0.0
+    if ($recordGraph) {
+        Reset-Graphs
+    }
 
     $powershell = [powershell]::Create()
     $powershell.Runspace = $runspace
@@ -682,8 +695,9 @@ function Start-BackgroundJob {
         PowerShell = $powershell
         Runspace   = $runspace
         Handle     = $powershell.BeginInvoke()
-        OnFinished = $onFinished
-        StartTime  = Get-Date
+        OnFinished  = $onFinished
+        StartTime   = Get-Date
+        RecordGraph = $recordGraph
     }
 }
 #endregion
@@ -1422,7 +1436,7 @@ function Start-Transcode {
         }
         return
     }
-    Start-BackgroundJob -jobFunction "Invoke-TranscodeJob" -request $request -onFinished {
+    Start-BackgroundJob -jobFunction "Invoke-TranscodeJob" -request $request -recordGraph $true -onFinished {
         param($result)
         Complete-Transcode -result $result
     }
@@ -1449,7 +1463,7 @@ function Complete-LosslessEstimate {
             return
         }
     }
-    Start-BackgroundJob -jobFunction "Invoke-TranscodeJob" -request $app.PendingRequest -onFinished {
+    Start-BackgroundJob -jobFunction "Invoke-TranscodeJob" -request $app.PendingRequest -recordGraph $true -onFinished {
         param($result)
         Complete-Transcode -result $result
     }
@@ -1538,9 +1552,27 @@ function Update-JobProgress {
     }
     $ui.ProgressDetailText.Text = $detail
 
+    if ($app.Job.RecordGraph) {
+        Add-GraphSample
+    }
+
+    # Merge: total time left of all output files, below the Cancel button
+    if ($sync.MergeProgress -and -not $sync.CancelRequested) {
+        $secondsLeft = Get-MergeSecondsLeft -progress $sync.MergeProgress -runningDoneSeconds $sync.DoneSeconds
+        if ($secondsLeft -ge 0) {
+            $ui.TotalEtaText.Text = "Total: about $(Format-Duration -seconds $secondsLeft) left"
+        } else {
+            $ui.TotalEtaText.Text = "Total: measuring the speed..."
+        }
+        $ui.TotalEtaText.Visibility = "Visible"
+    } else {
+        $ui.TotalEtaText.Visibility = "Collapsed"
+    }
+
     if ($app.Job.Handle.IsCompleted) {
         $job = $app.Job
         $app.Job = $null
+        $ui.TotalEtaText.Visibility = "Collapsed"
         try {
             $job.PowerShell.EndInvoke($job.Handle) | Out-Null
         } catch {
@@ -1893,7 +1925,7 @@ function Complete-MergeScan {
     $ui.MergeListBox.Text = $lines -join "`r`n"
     Set-Visible $ui.MergeListBox $true
 
-    $totalText = [TimeSpan]::FromSeconds([math]::Round([double](Get-TotalDuration -videoInfos $allInfos))).ToString("g")
+    $totalText = Format-Duration -seconds (Get-TotalDuration -videoInfos $allInfos)
     $info = "$(Format-VideoCount -count $allInfos.Count), $totalText in total, in this order (human order, folders and files sorted together by name)."
     if ($result.LabelCounts.Count -gt 0) {
         $labelTexts = $result.LabelCounts.Keys | ForEach-Object { "'$_' in $($result.LabelCounts[$_]) of $($allInfos.Count) videos" }
@@ -2009,7 +2041,7 @@ function Start-Merge {
     $ui.LogBox.Clear()
     Add-LogLine "Library: $($merge.LibraryFolder)"
     foreach ($plan in $plans) {
-        $durationText = [TimeSpan]::FromSeconds([math]::Round([double]$plan.TotalSeconds)).ToString("g")
+        $durationText = Format-Duration -seconds $plan.TotalSeconds
         Add-LogLine "Output: $(Join-Path $outputFolder $plan.Name).mp4 ($(Format-VideoCount -count $plan.Parts.Count), $durationText, $($plan.Format.Width)x$($plan.Format.Height))"
     }
     $app.PendingRequest = @{ Plans = $plans; Options = $options }
@@ -2021,7 +2053,7 @@ function Start-Merge {
         }
         return
     }
-    Start-BackgroundJob -jobFunction "Invoke-MergeJob" -request $app.PendingRequest -onFinished {
+    Start-BackgroundJob -jobFunction "Invoke-MergeJob" -request $app.PendingRequest -recordGraph $true -onFinished {
         param($result)
         Complete-Transcode -result $result
     }
@@ -2059,10 +2091,232 @@ function Complete-MergeLosslessEstimate {
             return
         }
     }
-    Start-BackgroundJob -jobFunction "Invoke-MergeJob" -request $app.PendingRequest -onFinished {
+    Start-BackgroundJob -jobFunction "Invoke-MergeJob" -request $app.PendingRequest -recordGraph $true -onFinished {
         param($result)
         Complete-Transcode -result $result
     }
+}
+#endregion
+
+
+#region ===== Graphs: frames per second, CPU and GPU usage (button "Graphs" beside "Log") =====
+# Samples: one a second while an encode or merge runs (Add-GraphSample, from the window timer), kept until the next one starts.
+# At 1200 samples every second sample is removed and the time between samples doubles, so a merge of many hours is
+# drawn as fast as a short encode. The graphs always go from the start (left) to the last sample (right).
+$GRAPH_MAX_SAMPLES = 1200
+
+# Background thread: reads the CPU and GPU usage once a second into $sync.CpuPercent / $sync.GpuPercent (-1 = cannot be read).
+# Runs outside the window thread, because reading the counters can take long (the first CPU counter: about 5 s).
+#   CPU: "% Processor Utility", the counter Task Manager shows (can be over 100 with turbo boost, so at most 100 is used)
+#   GPU: Get-GpuUsagePercent from two readings of the "GPU Engine" counters
+# The English counter names work on every Windows language (.NET reads them with their English names).
+function Invoke-UsageSampler {
+    $cpuCounter = $null
+    try {
+        $cpuCounter = New-Object System.Diagnostics.PerformanceCounter("Processor Information", "% Processor Utility", "_Total")
+        [void]$cpuCounter.NextValue()
+    } catch {
+        $cpuCounter = $null
+    }
+    $gpuCategory = $null
+    $gpuReading = $null
+    try {
+        $gpuCategory = New-Object System.Diagnostics.PerformanceCounterCategory("GPU Engine")
+        $gpuReading = $gpuCategory.ReadCategory()["utilization percentage"]
+    } catch {
+        $gpuCategory = $null
+    }
+    while (-not $sync.StopUsageSampler) {
+        Start-Sleep -Milliseconds 1000
+        $sync.CpuPercent = -1
+        if ($cpuCounter) {
+            try {
+                $sync.CpuPercent = [math]::Min(100, [double]$cpuCounter.NextValue())
+            } catch {}
+        }
+        $sync.GpuPercent = -1
+        if ($gpuCategory -and $gpuReading) {
+            try {
+                $newReading = $gpuCategory.ReadCategory()["utilization percentage"]
+                $sync.GpuPercent = Get-GpuUsagePercent -previous $gpuReading -current $newReading
+                $gpuReading = $newReading
+            } catch {}
+        }
+    }
+}
+
+# GPU usage like Task Manager: for every GPU and engine type (3D, VideoDecode, VideoProcessing, Copy ...) the sum over all
+# processes, the busiest one is the GPU usage. A counter instance is one engine of one process, e.g.
+# "pid_1234_luid_0x00000000_0x0000c28a_phys_0_eng_0_engtype_3d". The usage is the difference of two readings.
+function Get-GpuUsagePercent {
+    param (
+        [System.Diagnostics.InstanceDataCollection]$previous,
+        [System.Diagnostics.InstanceDataCollection]$current
+    )
+    $busyByEngine = @{}
+    foreach ($instanceName in $current.Keys) {
+        if ($previous.Contains($instanceName) -and $instanceName -match "_luid_(\w+?)_phys_.*_engtype_(\w*)$") {
+            $engine = "$($matches[1]) $($matches[2])"
+            $busyByEngine[$engine] += [System.Diagnostics.CounterSample]::Calculate($previous[$instanceName].Sample, $current[$instanceName].Sample)
+        }
+    }
+    $busiest = 0.0
+    foreach ($busy in $busyByEngine.Values) {
+        $busiest = [math]::Max($busiest, $busy)
+    }
+    return [math]::Min(100, $busiest)
+}
+
+# Starts Invoke-UsageSampler in its own runspace (once, when the window opens; stopped with $sync.StopUsageSampler)
+function Start-UsageSampler {
+    $sync.CpuPercent = -1
+    $sync.GpuPercent = -1
+    $sync.StopUsageSampler = $false
+    $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($functionName in @("Invoke-UsageSampler", "Get-GpuUsagePercent")) {
+        $definition = (Get-Item "function:\$functionName").Definition
+        $sessionState.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry $functionName, $definition))
+    }
+    $runspace = [runspacefactory]::CreateRunspace($sessionState)
+    $runspace.Open()
+    $runspace.SessionStateProxy.SetVariable("sync", $sync)
+    $powershell = [powershell]::Create()
+    $powershell.Runspace = $runspace
+    [void]$powershell.AddScript("Invoke-UsageSampler")
+    [void]$powershell.BeginInvoke()
+}
+
+# Empties the graphs (a new encode or merge starts)
+function Reset-Graphs {
+    $app.Graph = @{
+        Samples         = New-Object System.Collections.ArrayList
+        SampleSeconds   = 1                     # time between two samples
+        NextSampleTime  = [datetime]::MinValue
+    }
+    Update-Graphs
+}
+
+# Window timer: adds a sample (seconds since the start, fps of the running ffmpeg, CPU and GPU usage) when it is time
+function Add-GraphSample {
+    $graph = $app.Graph
+    $now = Get-Date
+    if ($now -lt $graph.NextSampleTime) {
+        return
+    }
+    $graph.NextSampleTime = $now.AddSeconds($graph.SampleSeconds)
+    [void]$graph.Samples.Add(@{
+        Seconds = ($now - $app.Job.StartTime).TotalSeconds
+        Fps     = [double]$sync.Fps
+        Cpu     = [double]$sync.CpuPercent
+        Gpu     = [double]$sync.GpuPercent
+    })
+    if ($graph.Samples.Count -ge $GRAPH_MAX_SAMPLES) {
+        for ($i = $graph.Samples.Count - 2; $i -ge 0; $i -= 2) {
+            $graph.Samples.RemoveAt($i)
+        }
+        $graph.SampleSeconds *= 2
+    }
+    if ($app.Ui.GraphToggle.IsChecked) {
+        Update-Graphs
+    }
+}
+
+# Top line of the fps graph: the highest value rounded up to 1, 2 or 5 x 10^n, at least 10 (e.g. 237 -> 500, 1000 -> 1000)
+function Get-GraphTop {
+    param (
+        [double]$highest
+    )
+    if ($highest -le 10) {
+        return 10
+    }
+    $power = [math]::Pow(10, [math]::Floor([math]::Log10($highest)))
+    foreach ($step in @(1, 2, 5, 10)) {
+        if ($step * $power -ge $highest) {
+            return $step * $power
+        }
+    }
+}
+
+# Draws one value of the samples (Fps, Cpu or Gpu) as a line over the whole width of its canvas, 0 at the bottom and $top at
+# the top (3 pixels from the edges, so a line at 0 or 100% is not hidden by the frame). Samples are spread by their time; samples that fall on the same pixel column are averaged; -1 (not known) is left out.
+function Set-GraphLine {
+    param (
+        [System.Windows.Shapes.Polyline]$line,
+        [System.Windows.Controls.Canvas]$canvas,
+        [string]$valueName,
+        [double]$top
+    )
+    $samples = $app.Graph.Samples
+    $points = New-Object System.Windows.Media.PointCollection
+    $width = $canvas.ActualWidth
+    $height = $canvas.ActualHeight
+    $lastSeconds = 0
+    if ($samples.Count -gt 0) {
+        $lastSeconds = $samples[$samples.Count - 1].Seconds
+    }
+    if ($width -gt 1 -and $samples.Count -ge 2 -and $lastSeconds -gt 0) {
+        $column = -1
+        $sum = 0.0
+        $count = 0
+        foreach ($sample in $samples) {
+            $value = $sample[$valueName]
+            if ($value -lt 0) {
+                continue
+            }
+            $x = [math]::Floor($sample.Seconds / $lastSeconds * ($width - 1))
+            if ($x -ne $column -and $count -gt 0) {
+                $points.Add((New-Object System.Windows.Point $column, ($height - 3 - ($sum / $count) / $top * ($height - 6))))
+                $sum = 0.0
+                $count = 0
+            }
+            $column = $x
+            $sum += [math]::Min($value, $top)
+            $count++
+        }
+        if ($count -gt 0) {
+            $points.Add((New-Object System.Windows.Point $column, ($height - 3 - ($sum / $count) / $top * ($height - 6))))
+        }
+    }
+    $line.Points = $points
+}
+
+# Draws the graphs and their texts (when the panel is opened, its size changes, or a sample is added while it is open)
+function Update-Graphs {
+    $ui = $app.Ui
+    $samples = @()
+    if ($app.Graph) {
+        $samples = $app.Graph.Samples
+    }
+    if ($samples.Count -lt 2) {
+        $ui.FpsLine.Points = $null
+        $ui.CpuLine.Points = $null
+        $ui.GpuLine.Points = $null
+        $ui.FpsGraphText.Text = "Encoding speed (frames per second)"
+        $ui.CpuGraphRun.Text = "CPU"
+        $ui.GpuGraphRun.Text = "GPU"
+        $ui.GraphTimeText.Text = "The graphs show the last encode or merge, from its start to its end."
+        return
+    }
+    $highestFps = 0.0
+    foreach ($sample in $samples) {
+        $highestFps = [math]::Max($highestFps, $sample.Fps)
+    }
+    $fpsTop = Get-GraphTop -highest $highestFps
+    Set-GraphLine -line $ui.FpsLine -canvas $ui.FpsCanvas -valueName "Fps" -top $fpsTop
+    Set-GraphLine -line $ui.CpuLine -canvas $ui.UsageCanvas -valueName "Cpu" -top 100
+    Set-GraphLine -line $ui.GpuLine -canvas $ui.UsageCanvas -valueName "Gpu" -top 100
+
+    $last = $samples[$samples.Count - 1]
+    $ui.FpsGraphText.Text = "Encoding speed: {0:N0} frames per second (top line = {1} fps, highest {2:N0})" -f $last.Fps, $fpsTop, $highestFps
+    $ui.CpuGraphRun.Text = "CPU not readable"
+    if ($last.Cpu -ge 0) {
+        $ui.CpuGraphRun.Text = "CPU {0:N0}%" -f $last.Cpu
+    }
+    $ui.GpuGraphRun.Text = "GPU not readable"
+    if ($last.Gpu -ge 0) {
+        $ui.GpuGraphRun.Text = "GPU {0:N0}%" -f $last.Gpu
+    }
+    $ui.GraphTimeText.Text = "From the start (left) to {0} (right), a point every {1} s." -f (Format-Duration -seconds $last.Seconds), $app.Graph.SampleSeconds
 }
 #endregion
 
@@ -2130,6 +2384,8 @@ function Show-TranscoderWindow {
         MergeLosslessFpsIndex  = 0
         MergeAudioIncludeIndex = 0
         MergeAudioCodecIndex   = 0
+        # Graphs of the last encode or merge (Reset-Graphs), $null before the first one
+        Graph                  = $null
     }
     $script:sync = [hashtable]::Synchronized(@{
         LogQueue        = New-Object System.Collections.Concurrent.ConcurrentQueue[string]
@@ -2137,6 +2393,7 @@ function Show-TranscoderWindow {
         CancelRequested = $false
         Result          = $null
     })
+    Start-UsageSampler
     foreach ($match in [regex]::Matches($WINDOW_XAML, '\sName="(\w+)"')) {
         $name = $match.Groups[1].Value
         $app.Ui[$name] = $window.FindName($name)
@@ -2466,6 +2723,10 @@ function Show-TranscoderWindow {
         }
     })
 
+    # --- Graphs: drawn when the panel is opened or its width changes ---
+    $ui.GraphToggle.Add_Checked({ Update-Graphs })
+    $ui.FpsCanvas.Add_SizeChanged({ if ($app.Ui.GraphToggle.IsChecked) { Update-Graphs } })
+
     # --- Timer: log, progress, end of the background work ---
     $timer = New-Object System.Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds(250)
@@ -2496,6 +2757,7 @@ function Show-TranscoderWindow {
             Stop-Transcode
         }
         $timer.Stop()
+        $sync.StopUsageSampler = $true
         Save-AppSettings
     })
 

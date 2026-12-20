@@ -1024,12 +1024,166 @@ function Get-HevcParameterSets {
     return ($parameterSets -join " ")
 }
 
+# h:mm:ss, e.g. 1:05:09; the hours go past 23, e.g. 30:00:00 for 30 hours
+function Format-Duration {
+    param (
+        [decimal]$seconds
+    )
+    $time = [TimeSpan]::FromSeconds([math]::Round([double]$seconds))
+    return "{0}:{1:mm\:ss}" -f [math]::Floor($time.TotalHours), $time
+}
+
+# ===== Total time left of a merge (all its output files) =====
+# Work is counted in seconds of output video: a part is its duration (2-pass: twice, the video is encoded twice),
+# a join is the duration of its output file.
+# Total time left = part work left / part speed + join work left / join speed, where
+#   part speed = part work done in this run / time it took (parts used again from an earlier run take no time),
+#                also counting the running part; not known until 10 s of parts are made
+#   join speed = the same for the joins of this run, also counting the running join; until 10 s of joining: 80x
+#                (measured on an i7-1165G7: 85x to 94x in 5 joins of 25 to 60 minutes of video; once 21x while the PC was busy).
+# The short steps between (HEVC header check, subtitles, chapters) are not counted.
+
+# $true if the part was made in an earlier run from the same source file with the same commands (it is used again)
+function Test-MergePartDone {
+    param (
+        [hashtable]$part
+    )
+    return ((Test-Path -LiteralPath $part.PartPath) -and (Test-Path -LiteralPath $part.KeyPath) -and
+            ([System.IO.File]::ReadAllText($part.KeyPath) -eq $part.Key))
+}
+
+# Part work of one part in seconds: its duration, 2-pass twice its duration
+function Get-MergePartWorkSeconds {
+    param (
+        [hashtable]$part
+    )
+    if ($part.Commands.Kind -eq "TwoPass") {
+        return 2 * [double]$part.DurationSeconds
+    }
+    return [double]$part.DurationSeconds
+}
+
+# Part work in seconds of the parts that still have to be made (not Test-MergePartDone)
+function Get-MergePartWorkLeft {
+    param (
+        [object[]]$parts
+    )
+    $workLeft = 0.0
+    foreach ($part in $parts) {
+        if (-not (Test-MergePartDone -part $part)) {
+            $workLeft += Get-MergePartWorkSeconds -part $part
+        }
+    }
+    return $workLeft
+}
+
+# The counters of the time estimate for all output files of one merge, made before the first part.
+# Synchronized: in the window the background work changes them and the window timer reads them.
+function New-MergeProgress {
+    param (
+        [object[]]$plans
+    )
+    $partWorkLeft = 0.0
+    $joinWorkLeft = 0.0
+    foreach ($plan in $plans) {
+        $partWorkLeft += Get-MergePartWorkLeft -parts $plan.Parts
+        $joinWorkLeft += [double]$plan.TotalSeconds
+    }
+    return [hashtable]::Synchronized(@{
+        PartWorkLeft  = $partWorkLeft
+        PartWorkDone  = 0.0
+        PartTime      = 0.0
+        JoinWorkLeft  = $joinWorkLeft
+        JoinWorkDone  = 0.0
+        JoinTime      = 0.0
+        RunningKind   = ""                    # "Part" or "Join" while one is made, otherwise ""
+        RunningStart  = [datetime]::MinValue  # when the running part or join started
+        RunningOffset = 0.0                   # part work of the running part already done (2-pass: pass 1 while pass 2 runs)
+    })
+}
+
+# Marks a part or join ($kind "Part" or "Join") as started now
+function Start-MergeWork {
+    param (
+        [hashtable]$progress,
+        [string]$kind
+    )
+    $progress.RunningOffset = 0.0
+    $progress.RunningStart = Get-Date
+    $progress.RunningKind = $kind
+}
+
+# Counts the running part or join as done
+function Complete-MergeWork {
+    param (
+        [hashtable]$progress,
+        [double]$workSeconds
+    )
+    $seconds = ((Get-Date) - $progress.RunningStart).TotalSeconds
+    if ($progress.RunningKind -eq "Part") {
+        $progress.PartWorkLeft = [math]::Max(0, $progress.PartWorkLeft - $workSeconds)
+        $progress.PartWorkDone += $workSeconds
+        $progress.PartTime += $seconds
+    } elseif ($progress.RunningKind -eq "Join") {
+        $progress.JoinWorkLeft = [math]::Max(0, $progress.JoinWorkLeft - $workSeconds)
+        $progress.JoinWorkDone += $workSeconds
+        $progress.JoinTime += $seconds
+    }
+    $progress.RunningKind = ""
+}
+
+# Total seconds left, or -1 while the part speed is not known yet
+#   runningDoneSeconds: how far the running ffmpeg is, in seconds of output video (0 if not known)
+function Get-MergeSecondsLeft {
+    param (
+        [hashtable]$progress,
+        [double]$runningDoneSeconds
+    )
+    $partWorkLeft = $progress.PartWorkLeft
+    $partWorkDone = $progress.PartWorkDone
+    $partTime = $progress.PartTime
+    $joinWorkLeft = $progress.JoinWorkLeft
+    $joinWorkDone = $progress.JoinWorkDone
+    $joinTime = $progress.JoinTime
+    if ($progress.RunningKind) {
+        $runningWork = $progress.RunningOffset + $runningDoneSeconds
+        $runningTime = ((Get-Date) - $progress.RunningStart).TotalSeconds
+        if ($progress.RunningKind -eq "Part") {
+            $partWorkLeft -= $runningWork
+            $partWorkDone += $runningWork
+            $partTime += $runningTime
+        } else {
+            $joinWorkLeft -= $runningWork
+            $joinWorkDone += $runningWork
+            $joinTime += $runningTime
+        }
+    }
+
+    $secondsLeft = 0.0
+    if ($partWorkLeft -gt 0) {
+        if ($partTime -lt 10 -or $partWorkDone -le 0) {
+            return -1
+        }
+        $secondsLeft += $partWorkLeft / ($partWorkDone / $partTime)
+    }
+    $joinSpeed = 80
+    if ($joinTime -ge 10 -and $joinWorkDone -gt 0) {
+        $joinSpeed = $joinWorkDone / $joinTime
+    }
+    if ($joinWorkLeft -gt 0) {
+        $secondsLeft += $joinWorkLeft / $joinSpeed
+    }
+    return $secondsLeft
+}
+
 # Makes one output file from its plan (see Get-MergePlan): parts, subtitles, chapters, join, then deletes the parts.
+# progress: the counters of the total time left (New-MergeProgress)
 # Returns Status ("Done", "Failed", "Cancelled"), Message, OutputFilename, SubtitleFilenames
 function Invoke-MergeGroup {
     param (
         [hashtable]$plan,
-        [hashtable]$options
+        [hashtable]$options,
+        [hashtable]$progress
     )
     $partsFolder = $plan.PartsFolder
     [void][System.IO.Directory]::CreateDirectory($partsFolder)
@@ -1051,8 +1205,7 @@ function Invoke-MergeGroup {
             return @{ Status = "Cancelled"; Message = "Cancelled. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
         }
         $stepText = "Part $($part.Number) of $($partCount): $($part.Title)"
-        $keyIsSame = (Test-Path -LiteralPath $part.KeyPath) -and ([System.IO.File]::ReadAllText($part.KeyPath) -eq $part.Key)
-        if ((Test-Path -LiteralPath $part.PartPath) -and $keyIsSame) {
+        if (Test-MergePartDone -part $part) {
             Write-MergeLog "$stepText - already made in an earlier run, used again."
             $partIndex++
             continue
@@ -1062,12 +1215,19 @@ function Invoke-MergeGroup {
                 Remove-Item -LiteralPath $oldFile -Force
             }
         }
-        Write-MergeLog $stepText
+        $secondsLeft = Get-MergeSecondsLeft -progress $progress -runningDoneSeconds 0
+        if ($secondsLeft -ge 0) {
+            Write-MergeLog "$stepText (total: about $(Format-Duration -seconds $secondsLeft) left)"
+        } else {
+            Write-MergeLog $stepText
+        }
 
+        Start-MergeWork -progress $progress -kind "Part"
         $commands = $part.Commands
         if ($commands.Kind -eq "TwoPass") {
             $exitCode = Invoke-MergeFfmpeg -command $commands.Pass1Command -stepText "$stepText, pass 1 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
             if ($exitCode -eq 0 -and -not (Test-MergeCancelled)) {
+                $progress.RunningOffset = [double]$part.DurationSeconds
                 $exitCode = Invoke-MergeFfmpeg -command $commands.Pass2Command -stepText "$stepText, pass 2 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
             }
             foreach ($statsFile in (Get-ChildItem -LiteralPath $partsFolder -File -Filter "$($part.StatsFilename)*")) {
@@ -1091,7 +1251,14 @@ function Invoke-MergeGroup {
                 if (Test-Path -LiteralPath $part.TempPath) {
                     Remove-Item -LiteralPath $part.TempPath -Force
                 }
+                # Time estimate: count the part work of this file again (with the new commands no part of it is done,
+                # except CPU parts of an earlier run), and measure the speed again (the GPU speed says nothing about the CPU)
+                $partWorkBefore = Get-MergePartWorkLeft -parts $plan.Parts[$partIndex..($partCount - 1)]
                 Set-MergePartCommands -plan $plan -options $options -useGpu $false
+                $progress.PartWorkLeft += (Get-MergePartWorkLeft -parts $plan.Parts) - $partWorkBefore
+                $progress.PartWorkDone = 0.0
+                $progress.PartTime = 0.0
+                $progress.RunningKind = ""
                 $encoderText = "CPU (libx265)"
                 $partIndex = 0
                 continue
@@ -1109,6 +1276,7 @@ function Invoke-MergeGroup {
         }
         Rename-Item -LiteralPath $part.TempPath -NewName (Split-Path $part.PartPath -Leaf)
         Write-MergeTextFile -path $part.KeyPath -text $part.Key
+        Complete-MergeWork -progress $progress -workSeconds (Get-MergePartWorkSeconds -part $part)
         $partIndex++
     }
 
@@ -1181,6 +1349,7 @@ function Invoke-MergeGroup {
         $embeddedSubtitles = $subtitleFiles
     }
     $joinCommand = Get-MergeJoinCommand -plan $plan -options $options -listFilename $listFilename -chaptersFilename $chaptersFilename -subtitleFiles $embeddedSubtitles -outputFilename $outputFilename
+    Start-MergeWork -progress $progress -kind "Join"
     $exitCode = Invoke-MergeFfmpeg -command $joinCommand -stepText "Joining $partCount parts" -totalSeconds $plan.TotalSeconds -workingDirectory $partsFolder
     if ((Test-MergeCancelled) -or $exitCode -ne 0) {
         if (Test-Path -LiteralPath $outputFilename) {
@@ -1191,6 +1360,7 @@ function Invoke-MergeGroup {
         }
         return @{ Status = "Failed"; Message = "Failed: joining the parts, ffmpeg exit code $exitCode, see the log. The parts are kept in $partsFolder." }
     }
+    Complete-MergeWork -progress $progress -workSeconds $plan.TotalSeconds
 
     # 5. Separate subtitle files next to the output, then delete the parts
     $subtitleFilenames = @()
@@ -1245,14 +1415,6 @@ function Read-LibraryFolder {
         }
         Write-Host "Folder not found: '$path'. Please enter the path of a folder (e.g. D:\Courses\Kubernetes)."
     }
-}
-
-# h:mm:ss, e.g. 1:05:09
-function Format-Duration {
-    param (
-        [decimal]$seconds
-    )
-    return [TimeSpan]::FromSeconds([math]::Round([double]$seconds)).ToString("h\:mm\:ss")
 }
 
 # Asks "Output?" (only if the library has more than one top-level folder with videos); returns $true for one file per folder
@@ -1561,8 +1723,9 @@ function Start-Merger {
         return
     }
 
+    $progress = New-MergeProgress -plans $plans
     foreach ($plan in $plans) {
-        $result = Invoke-MergeGroup -plan $plan -options $options
+        $result = Invoke-MergeGroup -plan $plan -options $options -progress $progress
         Write-Host $result.Message
         foreach ($subtitleFilename in $result.SubtitleFilenames) {
             Write-Host "Subtitles: $subtitleFilename"

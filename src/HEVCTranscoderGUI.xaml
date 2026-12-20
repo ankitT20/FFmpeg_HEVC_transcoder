@@ -787,6 +787,10 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
                     <!-- Status (left) and progress details (right) on one line, the progress bar under them -->
                     <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
                         <Grid.ColumnDefinitions>
@@ -821,12 +825,40 @@
                             </StackPanel>
                         </Button>
                     </StackPanel>
+                    <StackPanel Grid.Row="1" Grid.Column="0" Orientation="Horizontal" Margin="0,6,0,0">
+                        <ToggleButton Name="LogToggle" Style="{StaticResource ExpanderToggle}" Content="Log (ffmpeg commands and output)"/>
+                        <ToggleButton Name="GraphToggle" Style="{StaticResource ExpanderToggle}" Content="Graphs (fps, CPU, GPU)" Margin="20,0,0,0"/>
+                    </StackPanel>
+                    <!-- Merge: total time left, below the Cancel button -->
+                    <TextBlock Name="TotalEtaText" Grid.Row="1" Grid.Column="1" Style="{StaticResource MutedText}" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,6,0,0" Visibility="Collapsed"/>
                 </Grid>
-                <ToggleButton Name="LogToggle" Style="{StaticResource ExpanderToggle}" Content="Log (ffmpeg commands and output)" HorizontalAlignment="Left" Margin="0,6,0,0"/>
                 <TextBox Name="LogBox" Height="120" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="NoWrap"
                          VerticalContentAlignment="Top" Padding="8,6" FontFamily="Consolas" FontSize="12"
                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
                          Visibility="{Binding IsChecked, ElementName=LogToggle, Converter={StaticResource BoolToVisibility}}"/>
+                <!-- Graphs of the last encode or merge, from its start (left) to now or its end (right): frames per second,
+                     CPU usage (blue) and GPU usage (purple). Drawn by Update-Graphs. -->
+                <Border Margin="0,8,0,0" Padding="10,8,10,6" CornerRadius="6" BorderThickness="1" BorderBrush="{DynamicResource BorderColor}"
+                        Visibility="{Binding IsChecked, ElementName=GraphToggle, Converter={StaticResource BoolToVisibility}}">
+                    <StackPanel>
+                        <TextBlock Name="FpsGraphText" Style="{StaticResource MutedText}" Text="Encoding speed (frames per second)"/>
+                        <Border BorderThickness="1" BorderBrush="{DynamicResource BorderColor}" Margin="0,4,0,8">
+                            <Canvas Name="FpsCanvas" Height="70" ClipToBounds="True">
+                                <Polyline Name="FpsLine" Stroke="#22C55E" StrokeThickness="1.5" StrokeLineJoin="Round"/>
+                            </Canvas>
+                        </Border>
+                        <TextBlock Style="{StaticResource MutedText}">
+                            <Run Name="CpuGraphRun" Foreground="#3B82F6" Text="CPU"/><Run Text="   "/><Run Name="GpuGraphRun" Foreground="#A855F7" Text="GPU"/><Run Text="   usage in % (top line = 100%)"/>
+                        </TextBlock>
+                        <Border BorderThickness="1" BorderBrush="{DynamicResource BorderColor}" Margin="0,4,0,4">
+                            <Canvas Name="UsageCanvas" Height="70" ClipToBounds="True">
+                                <Polyline Name="CpuLine" Stroke="#3B82F6" StrokeThickness="1.5" StrokeLineJoin="Round"/>
+                                <Polyline Name="GpuLine" Stroke="#A855F7" StrokeThickness="1.5" StrokeLineJoin="Round"/>
+                            </Canvas>
+                        </Border>
+                        <TextBlock Name="GraphTimeText" Style="{StaticResource MutedText}" FontSize="11" Text="The graphs show the last encode or merge, from its start to its end."/>
+                    </StackPanel>
+                </Border>
             </StackPanel>
         </Border>
     </Grid>

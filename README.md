@@ -1,65 +1,92 @@
-# FFmpeg HEVC Transcoder with PowerShell GUI
+<div align="center">
 
-Make videos smaller with HEVC (H.265) on Windows: reduce the quality, make a video of exactly 180MB for WhatsApp, or speed up video and audio.
-Or merge a whole library (a folder of videos, also in nested folders) into one HEVC file with a chapter for every video and the subtitles.
-Runs on the Intel GPU (Quick Sync, `hevc_qsv`) when it can, and falls back to the CPU (`libx265`) when it cannot.
+# 🎬 HEVC Transcoder
 
-Scripts with the same options and the same ffmpeg commands:
-- `HEVCTranscoderGUI.ps1`: a window (default), with the tab **Merge Library**
-- `ReduceVideoQuality.ps1`: text mode in the terminal (CLI only)
-- `Merger.ps1`: library merge in text mode (CLI only)
+**Make videos smaller on Windows with HEVC (H.265): on the Intel GPU when it can, on the CPU when it must.**
 
-![HEVC Transcoder, dark theme, speeding up a screen recording on the Intel GPU](screenshots/gui-dark.png)
+Reduce the quality · make a video of exactly 180 MB for WhatsApp · speed up video and audio · merge a whole course folder into one file with chapters and subtitles
 
-<details>
-<summary>Light theme</summary>
+[![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)](#-requirements)
+[![PowerShell 5.1](https://img.shields.io/badge/PowerShell-5.1-5391FE)](#-requirements)
+[![FFmpeg 9.1+](https://img.shields.io/badge/FFmpeg-9.1%2B-007808)](https://ffmpeg.org)
+[![HEVC / H.265](https://img.shields.io/badge/codec-HEVC%20%2F%20H.265-8A2BE2)](#-how-it-works)
+[![Intel Quick Sync](https://img.shields.io/badge/GPU-Intel%20Quick%20Sync-0071C5)](#-how-it-works)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-![HEVC Transcoder, light theme, Reduce quality](screenshots/gui-light.png)
+[Quick start](#-quick-start) · [Features](#-features) · [The window](#-the-window) · [Merge a library](#-merge-a-library) · [FAQ](#-faq) · [How it works](#-how-it-works) · [Development](#-development)
 
-</details>
+![HEVC Transcoder, dark theme, speeding up a screen recording on the Intel GPU, with the graphs of frames per second, CPU and GPU usage](screenshots/gui-dark.png)
 
-## Quick start
+</div>
+
+## ✨ Features
+
+- 📉 **Reduce quality**: HEVC at Good, Normal or Low quality (CRF 28 / 32 / 35), a custom CRF, or lossless.
+- 📱 **WhatsApp 180 MB**: a 2-pass encode to exactly 180 MB, the largest video WhatsApp sends without "send as document".
+- ⏩ **Speed up**: 1.25x to 20x, video and audio together.
+- 🧩 **All in one**: speed up, then 180 MB if the sped-up video is still larger.
+- 📚 **Merge Library**: a whole folder of videos (also nested folders) into one file, with a chapter for every video and all subtitles. Stops and continues where it stopped, and shows the total time left.
+- ⚡ **Intel Quick Sync** (`hevc_qsv`) for speed, with automatic fallback to the CPU (`libx265`).
+- 🌗 **HDR aware**: keep HDR as 10-bit HEVC, or tone map it to 8-bit SDR.
+- 📈 **Live graphs**: frames per second, CPU and GPU usage, from the start of the encode to its end.
+- 🖥️ **Window or terminal**: the same options and the same ffmpeg commands in both.
+- 🛡️ **Careful with your files**: never overwrites an existing video (a free name like `_output(1).mp4` is used), never writes your videos to the system temp folder.
+
+## 🚀 Quick start
+
 1. Open **PowerShell as administrator** (Windows key, type `powershell`, right-click, *Run as administrator*).
 2. Paste this line and press Enter:
-```
-Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/HEVCTranscoderGUI.ps1 | iex
-```
-3. The terminal installs or updates FFmpeg if needed and detects the GPU, then the window opens. Keep the terminal open while you use the window, it shows messages.
+
+   ```powershell
+   Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/HEVCTranscoderGUI.ps1 | iex
+   ```
+
+3. The terminal installs or updates FFmpeg if needed and detects the GPU, then the window opens. Keep the terminal open while you use the window: it shows messages.
 
 > [!TIP]
-> Administrator rights are only needed to install or update FFmpeg. Windows blocks drag and drop into programs that run as administrator, so in an administrator PowerShell use **Browse...** or paste the path. Once FFmpeg is installed you can run the same line in a normal PowerShell, then drag and drop works too.
+> Administrator rights are only needed to install or update FFmpeg. Windows blocks drag and drop into programs that run as administrator, so in an administrator PowerShell use **Browse...** or paste the path. Once FFmpeg is installed, run the same line in a normal PowerShell, and drag and drop works too.
 
-### Text mode (CLI only)
-Same as above, with this line. It asks the same questions in the terminal, the output is saved in the current folder.
-```
+<details>
+<summary>⌨️ <b>Text mode</b> (no window): transcode one video, or merge a library</summary>
+
+Same steps, with one of these lines. They ask the same questions in the terminal.
+
+**One video** (`ReduceVideoQuality.ps1`, the output is saved in the current folder):
+```powershell
 Set-ExecutionPolicy Bypass -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/ReduceVideoQuality.ps1'))
 ```
 
-### Merge a library in text mode (CLI only)
-Same as above, with this line. It asks for the library folder and the options in the terminal.
-```
+**Merge a library** (`Merger.ps1`, asks for the library folder):
+```powershell
 Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/Merger.ps1 | iex
 ```
+</details>
 
-## Requirements
-- Windows 10 or 11 with Windows PowerShell 5.1 (built in). If started from PowerShell 7, the window script starts itself again in Windows PowerShell.
-- FFmpeg (`ffmpeg-full` from Chocolatey). Installed automatically if missing, and updated automatically if it is older than `$REQUIRED_FFMPEG_VER` at the top of each script (currently 9.1). Installing and updating need an administrator PowerShell.
-- Intel GPU with Quick Sync: optional, it makes the encode faster. Developed and tested on an Intel Core i7-1165G7 (Iris Xe), aimed at Intel laptops from 11th generation (i3-1115G4) on. Without a usable Intel GPU everything runs on the CPU.
+## 📋 Requirements
 
-## What it does
-| Tab / menu option | What it makes | Runs on |
+| | |
+|---|---|
+| 🪟 **Windows** | Windows 10 or 11 with Windows PowerShell 5.1 (built in). Started from PowerShell 7, the window script starts itself again in Windows PowerShell. |
+| 🎞️ **FFmpeg** | `ffmpeg-full` from Chocolatey. Installed automatically if missing, and updated automatically if it is older than `$REQUIRED_FFMPEG_VER` at the top of each script (currently 9.1). Installing and updating need an administrator PowerShell. |
+| ⚡ **Intel GPU** (optional) | Quick Sync makes the encode faster. Developed and tested on an Intel Core i7-1165G7 (Iris Xe), aimed at Intel laptops from 11th generation (i3-1115G4) on. Without a usable Intel GPU everything runs on the CPU. |
+
+## 🎛️ What each tab does
+
+| Tab (menu option in text mode) | What it makes | Runs on |
 |---|---|---|
-| Reduce quality (1) | HEVC at the chosen quality (CRF), or lossless | GPU with CPU fallback. Lossless: CPU |
-| WhatsApp 180MB (2) | 2-pass encode to exactly 180MB, the largest video WhatsApp sends without "send as document" | CPU only (only 2-pass hits the size exactly) |
-| Speed up (3) | Speeds up video and audio by the ratio | GPU with CPU fallback |
-| All in one (4) | Speed up, then a 2-pass encode to 180MB if the sped-up video is over 180MB | Speed up: GPU with CPU fallback. 2-pass: CPU |
+| 📉 Reduce quality (1) | HEVC at the chosen quality (CRF), or lossless | GPU with CPU fallback. Lossless: CPU |
+| 📱 WhatsApp 180MB (2) | 2-pass encode to exactly 180 MB | CPU only (only 2-pass hits the size exactly) |
+| ⏩ Speed up (3) | Video and audio sped up by the ratio | GPU with CPU fallback |
+| 🧩 All in one (4) | Speed up, then a 2-pass encode to 180 MB if the sped-up video is over 180 MB | Speed up: GPU with CPU fallback. 2-pass: CPU |
+| 📚 Merge Library | A folder of videos merged into one file (or one per top-level folder), see [Merge a library](#-merge-a-library) | GPU with CPU fallback. 2-pass and Lossless: CPU |
 
 ### Options
-In the window these are lists, in text mode they are questions in this order. Enter = default.
+
+In the window these are lists, in text mode they are questions in this order. **Bold** = default (Enter in text mode).
 
 | Option | Choices | Used in |
 |---|---|---|
-| Speed up ratio | 1.25x, 1.5x, 1.75x, **2x** (default), 2.25x, 2.5x, 2.75x, 3x, 3.5x, 4x, 4.5x, 5x, 5.5x, 6x, 6.5x, 7x, 8x, 9x, 10x, 15x, 20x. From 7x the output is without audio. | 3, 4 |
+| Speed up ratio | 1.25x, 1.5x, 1.75x, **2x**, 2.25x, 2.5x, 2.75x, 3x, 3.5x, 4x, 4.5x, 5x, 5.5x, 6x, 6.5x, 7x, 8x, 9x, 10x, 15x, 20x. From 7x the output is without audio. | 3, 4 |
 | Video quality | **Good (CRF 28)**, Normal (CRF 32), Low (CRF 35), Lossless, Custom CRF (1 to 51) | 1 (all), 3 and 4 (Good, Normal, Low) |
 | HDR (only for HDR10/PQ or HLG video) | **Keep HDR, output 10-bit HEVC**, Convert to SDR with tone mapping, output 8-bit HEVC | 1 (not for Lossless), 2, 3, 4 |
 | Preset | **Medium**, Slow | all |
@@ -69,93 +96,195 @@ In the window these are lists, in text mode they are questions in this order. En
 | Include audio (only if the video has audio, and below 7x) | **With audio**, Without audio | all |
 | Audio | Untouched (copied, not re-encoded), **AAC, original bitrate up to 320k**, AAC 128k | 1 (all), 3 and 4 (AAC only: the audio is sped up, so it is re-encoded) |
 
-Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180MB math subtracts 128 kbit/s for the audio.
+Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180 MB math subtracts 128 kbit/s for the audio.
 
-## Details
-**Output**
-- HEVC in MP4 with `-tag:v hvc1` (plays on Apple devices) and `-movflags +faststart` (starts playing before the whole file is downloaded).
-- Name: `<input name>_output.mp4`, or `_output(1).mp4`, `_output(2).mp4`, ... if the name exists.
-- Folder: window: the folder of the input video, or the folder chosen with **Change...**. Text mode: the current folder.
-- 8-bit, except: HDR video with "Keep HDR" (10-bit Main 10, HDR metadata kept), and Lossless of a 10-bit video (the source pixel format is kept, a conversion would not be lossless).
+## 🪟 The window
 
-**GPU (full QSV transcode)**
-- Decoding, filters and encoding all run on the Intel GPU. Quality: `-global_quality` = CRF + 1.
-- Only for H.264, HEVC, MPEG-2, VP9 and AV1 video. Other video (for example MPEG-4/DivX/Xvid, WMV, ProRes) uses the CPU.
-- If the GPU encode fails (ffmpeg error, or the output has no video frames), the unfinished file is deleted and the encode runs again on the CPU (`libx265`).
-- Preset Slow: on Intel GPUs `hevc_qsv` gives exactly the same output for `slow` and `medium`, so Slow sends `-preset veryslow` to the GPU (about 30-50% more time, measured). On the CPU, `libx265` `slow` takes about 70-120% more time (measured).
+- 🗂️ **Tabs**: the 4 options above, and **Merge Library**.
+- 📥 **Input video**: type or paste a path and press Enter, **Browse...**, or drag a video onto the window. The line below shows resolution, fps, codec, pixel format, duration, size, audio and HDR/SDR.
+- 📤 **Output**: "Output folder will be: ..." with **Change...**, and the file name that will be used.
+- 🔌 **Encoder line**: where the encode runs and why (GPU, or CPU for 2-pass, Lossless, "CPU only", or a codec the GPU does not decode).
+- ⏱️ **Progress**: percent, elapsed time, time left of the running step, ffmpeg speed. A merge also shows the **total time left** below the Cancel button. **Cancel** stops ffmpeg and deletes the unfinished output, `temp.mp4` and the x265 2-pass statistics files. **Show output** opens the folder with the file selected.
+- 📜 **Log**: every ffmpeg command and the ffmpeg output.
+- 📈 **Graphs** (beside Log): the encoding speed in frames per second, and the CPU usage (blue) and GPU usage (purple) in %, one point a second, from the start of the encode or merge (left) to now or its end (right). The graphs stay until the next encode starts.
+- 🌗 **Theme**: Auto (follows the Windows app theme), Dark, Light.
+- ⚙️ **Settings** (gear): Encoder Auto (Intel GPU with CPU fallback) or CPU only; Remember my choices; installed and required FFmpeg version, Update FFmpeg now (needs administrator); About; GitHub page.
 
-**FPS and VFR**
-- VFR keeps a variable frame rate (`-fps_mode vfr`) and removes repeated frames with the `mpdecimate` filter. "VFR cap to N" first limits the video to N frames per second (`fps=N`).
-- VFR type **Movie** (default): `mpdecimate=hi=0:lo=0:frac=0`, only frames that are exactly the same as the previous one are removed, real motion is never removed. Example (3:29 screen recording, VFR cap to 30): 5645 frames instead of 6270.
-- VFR type **Screen recording**: `mpdecimate` with FFmpeg's default thresholds. Also frames that are nearly the same as the previous one are removed, for example a still screen with a blinking cursor. Same example: 537 frames.
-- VFR on the GPU uses `-bf 0` (no B-frames). With B-frames `hevc_qsv` writes decode timestamps for a constant frame rate; with uneven frame gaps ffmpeg then moves frames to other times ("Non-monotonic DTS"). Without B-frames every frame keeps its exact timestamp. The file can be larger or smaller than with B-frames (measured: +41% and -6%).
+<details>
+<summary>☀️ Light theme</summary>
 
-**Speed up**
-- Video: `setpts=PTS/<ratio>`, exact for every ratio.
-- Audio: `atempo`, chained so that no single `atempo` is above 2 (FFmpeg skips audio samples above 2), for example 3x = `atempo=1.5,atempo=2`.
+![HEVC Transcoder, light theme, Reduce quality](screenshots/gui-light.png)
 
-**Lossless**
-- `libx265` with `-x265-params lossless=1` on the CPU: every frame is bit-identical to the decoded source.
-- Lossless keeps also the compression artifacts of a normal (lossy) video, so the output is often **larger** than the input. Before encoding, the size is estimated with short test encodes (no file is written). If the output may not be smaller than the input, it asks "Continue anyway?" (default No).
+</details>
 
-**WhatsApp 180MB (2-pass)**
-- Video bitrate = 1440000 / duration in seconds (kbit/s), minus 128 for the audio. Pass 1 writes only the x265 statistics files, pass 2 writes the video.
-- Option 4 writes the sped-up video to `temp.mp4` in the output folder (never the system temp folder) and deletes it at the end.
+<details>
+<summary>More about the window: settings file, graphs, differences to text mode</summary>
 
-## The window
-- **Tabs:** the 4 options above, and **Merge Library** (see [Merge a library](#merge-a-library-tab-merge-library-mergerps1)).
-- **Input video:** type or paste a path and press Enter, **Browse...**, or drag a video onto the window. The line below shows resolution, fps, codec, pixel format, duration, size, audio and HDR/SDR.
-- **Output:** "Output folder will be: ..." with **Change...**, and the file name that will be used.
-- **Encoder line:** where the encode runs and why (GPU, or CPU for 2-pass, Lossless, "CPU only", or a codec the GPU does not decode).
-- **Progress:** percent, elapsed time, time left of the running step, ffmpeg speed. **Cancel** stops ffmpeg and deletes the unfinished output, `temp.mp4` and the x265 2-pass statistics files. **Show output** opens the folder with the file selected.
-- **Log:** every ffmpeg command and the ffmpeg output.
-- **Theme:** Auto (follows the Windows app theme), Dark, Light.
-- **Settings (gear):** Encoder Auto (Intel GPU with CPU fallback) or CPU only; Remember my choices; installed and required FFmpeg version, Update FFmpeg now (needs administrator); About; GitHub page.
 - Settings are saved in `%AppData%\HEVCTranscoder\settings.json`: theme, encoder and "Remember my choices" always, the output folder and the last used options only if "Remember my choices" is on.
+- Graphs: the CPU usage is the Windows counter "% Processor Utility", the number Task Manager shows (at most 100%). The GPU usage is the busiest engine of the GPU (3D, Video Decode, Video Processing, ...), counted over all programs, like in Task Manager. The counters are read in the background; right after the window opens they need a few seconds, so the first points of the usage graph can be missing. A long merge keeps at most 1200 points (then a point every 2 s, 4 s, ...).
 - Differences to text mode: "Continue anyway?" for Lossless is a Yes/No dialog. If the GPU detection is not certain, the window does not ask "Prefer {GPU name}?" but uses the GPU if the test encode worked (choose CPU only in settings to avoid it).
 
-## Merge a library (tab Merge Library, Merger.ps1)
-Merges all videos of a folder and its subfolders into 8-bit HEVC MP4 (Lossless: the pixel format of the videos, for example 10-bit HDR stays 10-bit HDR): one file for the whole library, or one file per top-level folder (videos directly in the library folder then go into one file named after the library folder). In the window: choose the folder with **Browse...**, paste the path, or drag the folder onto the window.
+</details>
+
+## 📚 Merge a library
+
+Turn a course or a series (a folder of videos, also in nested folders) into **one HEVC file**, or **one file per top-level folder**, with a **chapter for every video** and **all subtitles**. In the window: open the **Merge Library** tab and choose the folder with **Browse...**, paste the path, or drag the folder onto the window. In text mode: `Merger.ps1`.
 
 ![Merge Library tab: a course in 3 top-level folders, sped up 1.5x into one file per folder, videos in human order](screenshots/gui-merge.png)
 
-**Order:** human order, not machine order: `1. 2. ... 9. 10.` (numbers are compared as numbers, letters without case). Files and subfolders of a folder are sorted together by name, so `1. Intro.mp4`, `2. Basics\`, `3. Outro.mp4` stay in this order. The list of videos in this order is shown before the merge starts. Hidden files and folders are skipped, folder links are not followed. Video files: `.mp4 .mkv .mov .m4v .webm .avi .wmv .flv .ts .m2ts .mts .mpg .mpeg`.
+- 🔢 **Human order**: `1. 2. ... 9. 10.`, not machine order (`1. 10. 2.`). The list is shown before the merge starts.
+- 🔖 **Chapters**: one per video, titled folder + file name, for example `2. Basics / 10. Tenth`.
+- 💬 **Subtitles**: `.vtt`, `.srt`, `.ass`, `.ssa` and subtitle tracks inside the videos, one subtitle per language, embedded in the MP4 and/or as a separate `.vtt` file. They stay in sync, also when sped up (1.5x, 2.5x, ...).
+- ⏯️ **Stop and continue**: Cancel (or Ctrl+C) keeps the finished parts; start the same merge again and it continues.
+- ⏳ **Total time left**, measured while it runs.
 
-**Modes**
 | Mode | What it makes | Runs on |
 |---|---|---|
 | Reduce quality | HEVC at the chosen quality (CRF), same as Reduce quality above | GPU with CPU fallback |
 | Speed up | Video, audio, subtitles and chapters sped up by the ratio | GPU with CPU fallback |
 | Target size (2-pass) | Each output file of the chosen size in MB (default 180). Video bitrate = MB x 8000 / duration in seconds (kbit/s), minus 128 for the audio (AAC 128k) | CPU only |
-| Lossless | Every frame bit-identical to the decoded source, the audio is AAC. Only if all videos of a file have the same size, pixel shape, pixel format and SDR/HDR, and for "every frame kept" the same frame rate (otherwise the reason is shown, for example `different sizes: 1280x720 (147 videos), 1920x1080 (1 video)`). The size is estimated first, as above | CPU only |
+| Lossless | Every frame bit-identical to the decoded source, the audio is AAC. Only if all videos of a file have the same size, pixel shape, pixel format and SDR/HDR, and for "every frame kept" the same frame rate (otherwise the reason is shown, for example `different sizes: 1280x720 (147 videos), 1920x1080 (1 video)`). The size is estimated first, as for one video | CPU only |
 
-The other options are the same as above (quality, preset, FPS, VFR type, audio), plus **Subtitles** (if any are found): No subtitles, Embedded in the MP4, Separate .vtt file, **Both** (default).
+The other options are the same as for one video (quality, preset, FPS, VFR type, audio), plus **Subtitles** (if any are found): No subtitles, Embedded in the MP4, Separate .vtt file, **Both** (default).
 
-**Output**
+<details>
+<summary>📂 Which videos, in which order</summary>
+
+- All videos of the folder and its subfolders. Video files: `.mp4 .mkv .mov .m4v .webm .avi .wmv .flv .ts .m2ts .mts .mpg .mpeg`. Hidden files and folders are skipped, folder links are not followed.
+- Human order: numbers are compared as numbers, letters without case. Files and subfolders of a folder are sorted together by name, so `1. Intro.mp4`, `2. Basics\`, `3. Outro.mp4` stay in this order.
+- One file per top-level folder: videos directly in the library folder go into one file named after the library folder.
+
+</details>
+
+<details>
+<summary>📤 The output file</summary>
+
+- 8-bit HEVC MP4. Lossless keeps the pixel format of the videos, for example 10-bit HDR stays 10-bit HDR.
 - Name: the name of the library folder (or of the top-level folder), `.mp4`. If a file is in the way: `(1)`, `(2)`, ... (no file is overwritten).
 - Folder: the folder that contains the library, or another folder (not inside the library).
 - Size and frame rate: the most common of the videos. A video with another size, rotated, or with non-square pixels is scaled to fit, with black bars. FPS "Original" with different frame rates: the most common frame rate.
-- HDR video is tone mapped to SDR (8-bit). If an output file has HDR video, the whole file is tagged BT.709 (the colours of HD SDR video, only the tags of the SDR videos change, not the pixels). Lossless keeps every pixel as it is.
+- HDR video is tone mapped to SDR (8-bit). If an output file has HDR video, the whole file is tagged BT.709 (the colours of HD SDR video; only the tags of the SDR videos change, not the pixels). Lossless keeps every pixel as it is.
 - Audio: stereo, the sample rate of the videos if they all have the same one, otherwise 48 kHz. A video without audio gets silence, so the videos after it stay in sync. "AAC, original bitrate up to 320k" uses the highest bitrate of the videos.
-- **Chapters:** one per video, title = folder + file name, for example `2. Basics / 10. Tenth`. Chapter times are in milliseconds, so a chapter starts within 1 ms of the first frame of its video.
+- Chapter times are in milliseconds, so a chapter starts within 1 ms of the first frame of its video.
 
-**Subtitles**
+</details>
+
+<details>
+<summary>💬 Subtitles in detail</summary>
+
 - Found next to the video: `<video name>.vtt`, `.srt`, `.ass`, `.ssa`, or with a language, for example `1. Intro.en.vtt`. Also text subtitle tracks inside the videos (for example in MKV). A subtitle file that is not UTF-8 is read in the Windows ANSI code page (for example windows-1252).
 - One merged subtitle per language: `en` and `eng` stay different languages, no language = `und`. A video without a subtitle of a language has no cues in it.
 - Speed up: every cue time is divided by the ratio (also decimal ratios like 1.5x and 2.5x), rounded to the millisecond, so subtitles stay in sync with the sped-up video. A cue longer than its video is cut at the end of the video.
 - **Separate .vtt file** (exact): `<output name>.vtt` for `und`, `<output name>.<language>.vtt` for the others. WebVTT keeps cue positions (`line:15%`), voice tags (`<v Name>`), `STYLE` and `REGION`. `.srt`, `.ass` and `.ssa` are converted to WebVTT by FFmpeg (ASS styles and positions are lost there).
 - **Embedded in the MP4** (`mov_text`): text and times are kept; cue positions and voice tags are lost (mov_text has no such fields).
 
-**How a merge works, and disk space**
+</details>
+
+<details>
+<summary>⚙️ How a merge works, disk space, total time left</summary>
+
 1. Every video is encoded into its own part file in `<output name>.parts` next to the output (never in the system temp folder): HEVC video, and the audio as 16-bit FLAC (lossless, so the audio is encoded to AAC only once). Free space needed in the output folder: about the size of the output for the video parts, plus the FLAC audio (measured 0.33 Mbit/s, about 150 MB per hour, for spoken course videos; music needs more, at most 1.5 Mbit/s at 48 kHz).
 2. The parts are joined: the video is copied (not encoded again), the audio is encoded to AAC, the chapters and subtitles are added. Then the parts folder is deleted.
 
+- **Total time left** (window: below the Cancel button; text mode: on every "Part N of M" line): the video seconds still to encode (2-pass counts twice; parts of an earlier run count nothing) divided by the speed measured on the parts of this run, plus the joins: their video seconds divided by the join speed of this run, for the first 10 s of joining 80x (measured on an i7-1165G7: 85x to 94x). The window shows "Total: measuring the speed..." for the first 10 s of encoding. After a switch from the GPU to the CPU the speed is measured again.
 - Cancel or Ctrl+C keeps the finished parts. Start the same merge again (same library and options) to continue: finished parts are used again, only the missing ones are encoded.
 - All parts of one output file come from the same encoder (GPU or CPU): HEVC from `hevc_qsv` and `libx265` cannot be joined into one stream. If one video of a file needs the CPU (other size, rotated, non-square pixels, or a codec the GPU does not decode), the whole file is encoded on the CPU, and the reason is shown. If the GPU fails on a part, all parts of that file are encoded again on the CPU.
 - Before joining, the HEVC headers of all parts are compared; if they differ, the merge stops with a message instead of writing a broken file.
 - A part is exactly as long as its video (rounded down to the microsecond). So the last frame before a new video can be shown shorter than one frame time (a few milliseconds), and nothing drifts over hundreds of videos.
 
-## Manual FFmpeg commands
+</details>
+
+## ❓ FAQ
+
+<details>
+<summary><b>Drag and drop does not work.</b></summary>
+
+Windows blocks drag and drop into programs that run as administrator. Use **Browse...** or paste the path, or, once FFmpeg is installed, start the window from a normal (not administrator) PowerShell.
+</details>
+
+<details>
+<summary><b>Why is my lossless file larger than the input?</b></summary>
+
+Lossless keeps every pixel of the decoded video, including the compression artifacts of a normal (lossy) video, so the output is often **larger** than the input. The size is estimated before encoding; if the output may not be smaller than the input, you are asked "Continue anyway?" (default No).
+</details>
+
+<details>
+<summary><b>Why does it use the CPU and not my GPU?</b></summary>
+
+The encoder line (window) or the messages in the terminal (text mode) say why: 2-pass (WhatsApp 180MB, Target size) and Lossless always use the CPU; the GPU decodes only H.264, HEVC, MPEG-2, VP9 and AV1; "CPU only" is chosen in the window's settings; or no usable Intel GPU was found. In a merge, one video that needs the CPU puts its whole output file on the CPU.
+</details>
+
+<details>
+<summary><b>Does the output play on my phone / Apple devices?</b></summary>
+
+The files are HEVC in MP4 with `-tag:v hvc1`, the tag Apple devices need, and `-movflags +faststart`, so they start playing before the whole file is downloaded.
+</details>
+
+<details>
+<summary><b>Where do the temporary files go?</b></summary>
+
+Into the output folder (text mode: the current folder), never into the system temp folder (a video can be 100 GB): `temp.mp4` (or `temp(1).mp4` ... if the name exists) for All in one, the x265 statistics files of a 2-pass encode, and the `<output name>.parts` folder for a merge. They are deleted at the end.
+</details>
+
+## 🔬 How it works
+
+<details>
+<summary>📤 Output</summary>
+
+- HEVC in MP4 with `-tag:v hvc1` (plays on Apple devices) and `-movflags +faststart` (starts playing before the whole file is downloaded).
+- Name: `<input name>_output.mp4`, or `_output(1).mp4`, `_output(2).mp4`, ... if the name exists.
+- Folder: window: the folder of the input video, or the folder chosen with **Change...**. Text mode: the current folder.
+- 8-bit, except: HDR video with "Keep HDR" (10-bit Main 10, HDR metadata kept), and Lossless of a 10-bit video (the source pixel format is kept, a conversion would not be lossless).
+
+</details>
+
+<details>
+<summary>⚡ GPU (full QSV transcode)</summary>
+
+- Decoding, filters and encoding all run on the Intel GPU. Quality: `-global_quality` = CRF + 1.
+- Only for H.264, HEVC, MPEG-2, VP9 and AV1 video. Other video (for example MPEG-4/DivX/Xvid, WMV, ProRes) uses the CPU.
+- If the GPU encode fails (ffmpeg error, or the output has no video frames), the unfinished file is deleted and the encode runs again on the CPU (`libx265`).
+- Preset Slow: on Intel GPUs `hevc_qsv` gives exactly the same output for `slow` and `medium`, so Slow sends `-preset veryslow` to the GPU (about 30-50% more time, measured). On the CPU, `libx265` `slow` takes about 70-120% more time (measured).
+
+</details>
+
+<details>
+<summary>🎞️ FPS and VFR</summary>
+
+- VFR keeps a variable frame rate (`-fps_mode vfr`) and removes repeated frames with the `mpdecimate` filter. "VFR cap to N" first limits the video to N frames per second (`fps=N`).
+- VFR type **Movie** (default): `mpdecimate=hi=0:lo=0:frac=0`, only frames that are exactly the same as the previous one are removed, real motion is never removed. Example (3:29 screen recording, VFR cap to 30): 5645 frames instead of 6270.
+- VFR type **Screen recording**: `mpdecimate` with FFmpeg's default thresholds. Also frames that are nearly the same as the previous one are removed, for example a still screen with a blinking cursor. Same example: 537 frames.
+- VFR on the GPU uses `-bf 0` (no B-frames). With B-frames `hevc_qsv` writes decode timestamps for a constant frame rate; with uneven frame gaps ffmpeg then moves frames to other times ("Non-monotonic DTS"). Without B-frames every frame keeps its exact timestamp. The file can be larger or smaller than with B-frames (measured: +41% and -6%).
+
+</details>
+
+<details>
+<summary>⏩ Speed up</summary>
+
+- Video: `setpts=PTS/<ratio>`, exact for every ratio.
+- Audio: `atempo`, chained so that no single `atempo` is above 2 (FFmpeg skips audio samples above 2), for example 3x = `atempo=1.5,atempo=2`.
+
+</details>
+
+<details>
+<summary>💎 Lossless</summary>
+
+- `libx265` with `-x265-params lossless=1` on the CPU: every frame is bit-identical to the decoded source.
+- Lossless keeps also the compression artifacts of a normal (lossy) video, so the output is often **larger** than the input. Before encoding, the size is estimated with short test encodes (no file is written). If the output may not be smaller than the input, it asks "Continue anyway?" (default No).
+
+</details>
+
+<details>
+<summary>📱 WhatsApp 180MB (2-pass)</summary>
+
+- Video bitrate = 1440000 / duration in seconds (kbit/s), minus 128 for the audio. Pass 1 writes only the x265 statistics files, pass 2 writes the video.
+- Option 4 writes the sped-up video to `temp.mp4` in the output folder (never the system temp folder) and deletes it at the end.
+
+</details>
+
+<details>
+<summary>🧪 Manual FFmpeg commands</summary>
+
 The basic commands behind the options (the scripts add the GPU, HDR, FPS and audio options described above):
 ```
 # Reduce quality, CRF 28 (higher CRF = smaller file, lower quality, range 0 to 51)
@@ -176,15 +305,32 @@ ffmpeg -i input.mp4 -filter_complex "[0:v]setpts=PTS/3[v];[0:a]atempo=1.5,atempo
 ```
 More notes (manual install of FFmpeg, older commands): [OLD_README.md](OLD_README.md).
 
-## Development
-`Merger.ps1` and `HEVCTranscoderGUI.ps1` are built from the files in `src` by `src\Build.ps1`: it copies the shared functions from `ReduceVideoQuality.ps1` (and the merge functions into the window) into the templates, so every script stays a single file for the `irm` line. To change them, change `ReduceVideoQuality.ps1` or `src\*.template.ps1` / `src\HEVCTranscoderGUI.xaml`, then run:
+</details>
+
+## 🔧 Development
+
 ```
+ReduceVideoQuality.ps1            text mode, one video; the shared encoding functions live here
+src/
+  HEVCTranscoderGUI.template.ps1  the window
+  HEVCTranscoderGUI.xaml          the window layout
+  Merger.template.ps1             library merge (text mode, and the merge functions of the window)
+  Build.ps1                       builds the two scripts below
+HEVCTranscoderGUI.ps1             built: the window (one file, for the irm line)
+Merger.ps1                        built: library merge in text mode (one file, for the irm line)
+```
+
+`Merger.ps1` and `HEVCTranscoderGUI.ps1` are built from the files in `src` by `src\Build.ps1`: it copies the shared functions from `ReduceVideoQuality.ps1` (and the merge functions into the window) into the templates, so every script stays a single file for the `irm` line. To change them, change `ReduceVideoQuality.ps1` or `src\*.template.ps1` / `src\HEVCTranscoderGUI.xaml`, then run:
+
+```powershell
 powershell -ExecutionPolicy Bypass -File src\Build.ps1
 ```
 
-## Credits
+## 🙏 Credits
+
 - [FFmpeg](https://ffmpeg.org), [x265](https://www.videolan.org/developers/x265.html), Intel Quick Sync Video.
 - The window design (theme colours, styles, top bar) is based on [winutil](https://github.com/ChrisTitusTech/winutil) by Chris Titus Tech, MIT License, Copyright (c) 2022 CT Tech Group LLC. The license text is in the header of `HEVCTranscoderGUI.ps1`.
 
-## License
+## 📄 License
+
 [MIT](LICENSE)

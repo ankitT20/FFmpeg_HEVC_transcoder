@@ -37,7 +37,8 @@ $GUI_MERGE_FUNCTIONS = @(
     "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Get-MergeGpuProblem", "Test-MergeNeedsScaling",
     "Get-MergePartCommands", "Set-MergePartCommands", "Get-MergePlan", "Get-HevcParameterSets",
     "Get-MergeJoinCommand", "Remove-MergeParts", "Get-TotalDuration", "Get-MergeLosslessEstimateMB", "Format-VideoCount", "Test-PathInsideFolder",
-    "Invoke-MergeGroup"
+    "Format-Duration", "Test-MergePartDone", "Get-MergePartWorkSeconds", "Get-MergePartWorkLeft", "New-MergeProgress",
+    "Start-MergeWork", "Complete-MergeWork", "Get-MergeSecondsLeft", "Invoke-MergeGroup"
 )
 
 # Returns the text of one function: the comment lines right above it, and the function up to its closing "}"
