@@ -26,13 +26,14 @@ function Get-VideoDuration {
     }
 }
 
+# -LiteralPath everywhere in this script: file names can contain [ ], which -Path reads as wildcards
 function Get-UniqueOutputFilename {
     param (
         [string]$baseFilename
     )
     $outputFilename = "$baseFilename.mp4"
     $i = 1
-    while (Test-Path $outputFilename) {
+    while (Test-Path -LiteralPath $outputFilename) {
         $outputFilename = "$baseFilename($i).mp4"
         $i++
     }
@@ -45,7 +46,7 @@ function Get-TempFilename {
     )
     $tempFilename = "$baseFilename.mp4"
     $i = 1
-    while (Test-Path $tempFilename) {
+    while (Test-Path -LiteralPath $tempFilename) {
         $tempFilename = "$baseFilename($i).mp4"
         $i++
     }
@@ -330,15 +331,53 @@ function Get-AudioCodecArgs {
     return "-c:a aac -b:a ${aacBitrate}k"
 }
 
-# Asks "FPS?" and returns two settings for the ffmpeg command:
+# Video filter for the VFR choices of the FPS question (see Get-FpsSettings)
+#   fpsCap  = N for "VFR cap to N": fps=N gives at most N frames per second (it also repeats frames where the video has less than N,
+#             mpdecimate then removes these repeated frames again); 0 for "VFR" without a cap (no fps filter)
+#   vfrType = "screen" (screen recording): mpdecimate with FFmpeg's default thresholds (hi=64*12, lo=64*5, frac=0.33):
+#                 a frame is removed if no 8x8 block differs from the previous frame by more than hi, and at most 33% of the blocks
+#                 differ by more than lo (64 = 1 unit of difference for each pixel of the block), so also frames that are only
+#                 nearly the same are removed, e.g. a still screen with a blinking cursor or slight noise
+#             "movie": mpdecimate=hi=0:lo=0:frac=0 removes only frames that are exactly the same as the previous one,
+#                 real motion is never removed
+#   (FFmpeg scales hi and lo for 10-bit video, so the same values work when HDR is kept)
+function Get-VfrFilter {
+    param (
+        [int]$fpsCap,
+        [string]$vfrType
+    )
+    if ($vfrType -eq "movie") {
+        $decimateFilter = "mpdecimate=hi=0:lo=0:frac=0"
+    } else {
+        $decimateFilter = "mpdecimate"
+    }
+    if ($fpsCap -gt 0) {
+        return "fps=$fpsCap,$decimateFilter"
+    }
+    return $decimateFilter
+}
+
+# Asks "VFR type?" (after a VFR choice of the FPS question) and returns "movie" (default) or "screen" for Get-VfrFilter
+function Get-VfrType {
+    Write-Host "VFR type?"
+    Write-Host "1. Movie (removes only frames that are exactly the same as the previous one)"
+    Write-Host "2. Screen recording (also removes frames that are nearly the same as the previous one, e.g. a still screen)"
+    Write-Host " "
+    $vfrOption = Read-Host "Enter your choice (default 1)"
+    if ($vfrOption -eq 2) {
+        return "screen"
+    }
+    return "movie"
+}
+
+# Asks "FPS?" (and "VFR type?" for the VFR choices) and returns two settings for the ffmpeg command:
 #   Args   = output option
 #              ""             = original frame rate (default)
 #              -fpsmax 60     = 60 FPS, but keeps the original if it is lower than 60
 #              -r 30 / -r 24  = exactly 30 / 24 FPS
 #              -fps_mode vfr  = variable frame rate
-#   Filter = video filter, only for "VFR cap to N" (ffmpeg does not allow -r or -fpsmax together with -fps_mode vfr)
-#              fps=N                       = at most N frames per second (it also repeats frames where the video has less than N)
-#              mpdecimate=hi=0:lo=0:frac=0 = removes frames that are exactly the same as the previous one (the repeated frames), so it stays VFR
+#   Filter = video filter, only for the VFR choices, from Get-VfrFilter
+#            (ffmpeg does not allow -r or -fpsmax together with -fps_mode vfr, so the cap is the fps filter)
 function Get-FpsSettings {
     Write-Host "FPS?"
     Write-Host "1. Original"
@@ -355,17 +394,17 @@ function Get-FpsSettings {
         2 { return @{ Args = "-fpsmax 60";    Filter = "" } }
         3 { return @{ Args = "-r 30";         Filter = "" } }
         4 { return @{ Args = "-r 24";         Filter = "" } }
-        5 { return @{ Args = "-fps_mode vfr"; Filter = "" } }
-        6 { return @{ Args = "-fps_mode vfr"; Filter = "fps=60,mpdecimate=hi=0:lo=0:frac=0" } }
-        7 { return @{ Args = "-fps_mode vfr"; Filter = "fps=30,mpdecimate=hi=0:lo=0:frac=0" } }
-        8 { return @{ Args = "-fps_mode vfr"; Filter = "fps=24,mpdecimate=hi=0:lo=0:frac=0" } }
+        5 { return @{ Args = "-fps_mode vfr"; Filter = (Get-VfrFilter -fpsCap 0 -vfrType (Get-VfrType)) } }
+        6 { return @{ Args = "-fps_mode vfr"; Filter = (Get-VfrFilter -fpsCap 60 -vfrType (Get-VfrType)) } }
+        7 { return @{ Args = "-fps_mode vfr"; Filter = (Get-VfrFilter -fpsCap 30 -vfrType (Get-VfrType)) } }
+        8 { return @{ Args = "-fps_mode vfr"; Filter = (Get-VfrFilter -fpsCap 24 -vfrType (Get-VfrType)) } }
         default { return @{ Args = ""; Filter = "" } }
     }
 }
 
 # Lossless version of the FPS question: the frame rate is kept or lowered, frames are never duplicated
 #   Original = -fps_mode passthrough, every frame is kept with its original timestamp
-#   Max N    = fps=N + mpdecimate (see Get-FpsSettings), frames are only dropped, the output is VFR
+#   Max N    = fps=N + mpdecimate=hi=0:lo=0:frac=0 (only exact repeats, see Get-VfrFilter "movie"), frames are only dropped, the output is VFR
 function Get-LosslessFpsSettings {
     Write-Host "FPS? (lossless: frames are only dropped, never duplicated)"
     Write-Host "1. Original (every frame kept)"
@@ -512,13 +551,17 @@ function Get-VideoFilter {
 #        "slow" is sent as -preset veryslow: on Intel GPUs hevc_qsv runs "slow" exactly like "medium" (TargetUsage 4,
 #        same output), "veryslow" (TargetUsage 1) is the slower level that really compresses better
 #        -profile:v main10 when HDR is kept (10-bit)
+#        -bf 0 (no B-frames) when the output is VFR: with B-frames hevc_qsv writes decode timestamps for a constant
+#        frame rate, with uneven frame gaps they go backwards and ffmpeg moves frames to other times
+#        ("Non-monotonic DTS"); without B-frames every frame keeps its exact timestamp
 #   CPU: libx265, -pix_fmt from Get-CpuPixelFormat (8-bit, or 10-bit when HDR is kept)
 function Get-VideoEncoderArgs {
     param (
         [bool]$useGpu,
         [string]$hdrMode,
         [int]$crf,
-        [string]$preset
+        [string]$preset,
+        [bool]$vfr
     )
     if ($useGpu) {
         $globalQuality = [math]::Min($crf + 1, 51)
@@ -527,10 +570,14 @@ function Get-VideoEncoderArgs {
         } else {
             $gpuPreset = $preset
         }
+        $gpuArgs = "-vcodec hevc_qsv -global_quality $globalQuality -preset $gpuPreset"
         if ($hdrMode -eq "keep") {
-            return "-vcodec hevc_qsv -profile:v main10 -global_quality $globalQuality -preset $gpuPreset"
+            $gpuArgs = "-vcodec hevc_qsv -profile:v main10 -global_quality $globalQuality -preset $gpuPreset"
         }
-        return "-vcodec hevc_qsv -global_quality $globalQuality -preset $gpuPreset"
+        if ($vfr) {
+            $gpuArgs += " -bf 0"
+        }
+        return $gpuArgs
     }
     $pixelFormat = Get-CpuPixelFormat -hdrMode $hdrMode
     return "-vcodec libx265 -crf $crf -preset $preset -pix_fmt $pixelFormat"
@@ -542,7 +589,7 @@ function Test-OutputHasVideo {
     param (
         [string]$outputFilename
     )
-    if (-not (Test-Path $outputFilename)) {
+    if (-not (Test-Path -LiteralPath $outputFilename)) {
         return $false
     }
     $frameCount = ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$outputFilename" | Select-Object -First 1
@@ -577,8 +624,8 @@ function Invoke-EncodeWithFallback {
             return
         }
         # Delete the unfinished output file (the script's own output file, never the input)
-        if (Test-Path $outputFilename) {
-            Remove-Item $outputFilename -Force
+        if (Test-Path -LiteralPath $outputFilename) {
+            Remove-Item -LiteralPath $outputFilename -Force
         }
     }
     Write-Host "Running command (CPU, full software transcode): $cpuCommand"
@@ -599,7 +646,7 @@ function Get-ReduceQualityCommand {
     )
     $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename
     $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
 
     if ($videoFilter) {
         $filterArgs = "-vf `"$videoFilter`""
@@ -717,7 +764,7 @@ function Reduce-VideoQuality {
         $videoEstimateMB = Get-LosslessVideoEstimateMB -filename $filename -duration $duration -filterArgs $filterArgs -fpsArgs $fps.Args -preset $preset
         $audioEstimateMB = Get-AudioEstimateMB -filename $filename -duration $duration -audioArgs $audioArgs
         $outputEstimateMB = $videoEstimateMB + $audioEstimateMB
-        $inputMB = (Get-Item $filename).Length / 1MB
+        $inputMB = (Get-Item -LiteralPath $filename).Length / 1MB
         Write-Host ("Lossless: estimated output size about {0:N1} MB, input size {1:N1} MB." -f $outputEstimateMB, $inputMB)
         if ($outputEstimateMB -ge $inputMB) {
             Write-Host "The output size may not be less than the input: lossless keeps every pixel exactly, also the compression artifacts of the input."
@@ -781,6 +828,58 @@ function WhatsApp-VideoQuality {
 }
 
 
+# Speed-up ratios of the "Speed up ratio?" question (option 3 and 4)
+function Get-SpeedUpRatioList {
+    return @(1.25, 1.5, 1.75, 2, 2.25, 2.5, 2.75, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8, 9, 10, 15, 20)
+}
+
+# $true if the sped-up video is made without audio: from 7x the audio is not useful anymore
+function Test-SpeedUpWithoutAudio {
+    param (
+        [double]$ratio
+    )
+    return ($ratio -ge 7)
+}
+
+# Asks "Speed up ratio?" and returns the ratio (default 2)
+function Get-SpeedUpRatio {
+    $ratios = Get-SpeedUpRatioList
+    Write-Host "Speed up ratio?"
+    for ($i = 0; $i -lt $ratios.Count; $i++) {
+        $text = "$($i + 1). $($ratios[$i])x"
+        if ($ratios[$i] -eq 2) {
+            $text += " (default)"
+        }
+        if (Test-SpeedUpWithoutAudio -ratio $ratios[$i]) {
+            $text += " (no audio)"
+        }
+        Write-Host $text
+    }
+    Write-Host " "
+    $ratioOption = Read-Host "Enter your choice (default 4)"
+    $index = 0
+    if ([int]::TryParse($ratioOption, [ref]$index) -and $index -ge 1 -and $index -le $ratios.Count) {
+        return [double]$ratios[$index - 1]
+    }
+    return 2.0
+}
+
+# Audio filter for the speed-up: atempo, chained so that no atempo is above 2
+# (FFmpeg documentation: "tempo greater than 2 will skip some samples rather than blend them in",
+# the fix is to daisy-chain several atempo filters), e.g. 2 = atempo=2, 3 = atempo=1.5,atempo=2, 6.5 = atempo=1.625,atempo=2,atempo=2
+function Get-AtempoFilter {
+    param (
+        [double]$ratio
+    )
+    $filters = @()
+    $remainingRatio = $ratio
+    while ($remainingRatio -gt 2) {
+        $filters += "atempo=2"
+        $remainingRatio = $remainingRatio / 2
+    }
+    return ((@("atempo=$remainingRatio") + $filters) -join ",")
+}
+
 # Builds the speed-up command (used by option 3 and option 4), GPU or CPU
 function Get-SpeedUpCommand {
     param (
@@ -794,17 +893,18 @@ function Get-SpeedUpCommand {
         [hashtable]$fps,
         [string]$audioArgs
     )
-    # Calculate video PTS multiplier (1 / ratio)
-    $videoPTS = [math]::Round(1 / $ratio, 3)
-    $audioTempo = $ratio
+    # setpts=PTS/ratio = new timestamps of the faster video, exact for every ratio
+    # (a rounded multiplier like setpts=0.333*PTS for 3x makes the video 0.1% shorter than the audio, 1.2 s for a 1-hour input)
+    $speedUpFilter = "setpts=PTS/$ratio"
+    $audioFilter = Get-AtempoFilter -ratio $ratio
 
     $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename
     # The "VFR cap to N" filter goes after setpts, so it caps the frame rate of the sped-up video
-    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter "setpts=$videoPTS*PTS" -fpsFilter $fps.Filter
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset
+    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $fps.Filter
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
 
     if ($audioArgs -ne "-an") {
-        $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]atempo=$audioTempo[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+        $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]$audioFilter[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
     } else {
         $command = "ffmpeg $inputArgs -filter:v `"$videoFilter`" $encoderArgs $($fps.Args) -an -tag:v hvc1 -movflags +faststart `"$outputFilename`""
     }
@@ -818,32 +918,25 @@ function SpeedUp-Video {
         [bool]$useGpu
     )
 
-    $ratio = Read-Host "Enter speed up ratio number (e.g. 2 for 2x, 3 for 3x)"
-    $parsedRatio = 0
-
-    if (-not [double]::TryParse($ratio, [ref]$parsedRatio)) {
-        Write-Host "Invalid ratio. Please enter a valid number like 2 or 3."
-        exit
-    }
-
-    if ($parsedRatio -le 0) {
-        Write-Host "Speed-up ratio must be greater than 0."
-        exit
-    }
-
+    $ratio = Get-SpeedUpRatio
     $crf = Get-VideoQualityCrf
     $hdrMode = Get-HdrMode -filename $filename
     $preset = Get-Preset -useGpu $useGpu
     $fps = Get-FpsSettings
-    $withAudio = Get-AudioChoice -filename $filename
+    if (Test-SpeedUpWithoutAudio -ratio $ratio) {
+        Write-Host "Speed up ${ratio}x: the output is without audio (7x and more)."
+        $withAudio = $false
+    } else {
+        $withAudio = Get-AudioChoice -filename $filename
+    }
     if ($withAudio) {
         $audioArgs = Get-AudioCodecArgs -filename $filename -allowUntouched $false
     } else {
         $audioArgs = "-an"
     }
 
-    $gpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $true -hdrMode $hdrMode -ratio $parsedRatio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-    $cpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $hdrMode -ratio $parsedRatio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
+    $gpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $true -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
+    $cpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
     Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -cpuCommand $cpuCommand -outputFilename $outputFilename
     Write-Host "DONE: Sped-up video saved to $outputFilename"
 }
@@ -855,37 +948,33 @@ function AllInOne {
         [string]$tempFilename,
         [bool]$useGpu
     )
-    $ratio = Read-Host "Enter speed up ratio number (e.g. 2 for 2x, 3 for 3x)"
-    $parsedRatio = 0
-    if (-not [double]::TryParse($ratio, [ref]$parsedRatio)) {
-        Write-Host "Invalid ratio. Please enter a valid number like 2 or 3."
-        exit
-    }
-    if ($parsedRatio -le 0) {
-        Write-Host "Speed-up ratio must be greater than 0."
-        exit
-    }
+    $ratio = Get-SpeedUpRatio
     $crf = Get-VideoQualityCrf
     $hdrMode = Get-HdrMode -filename $filename
     $preset = Get-Preset -useGpu $useGpu
     $fps = Get-FpsSettings
-    $withAudio = Get-AudioChoice -filename $filename
+    if (Test-SpeedUpWithoutAudio -ratio $ratio) {
+        Write-Host "Speed up ${ratio}x: the output is without audio (7x and more)."
+        $withAudio = $false
+    } else {
+        $withAudio = Get-AudioChoice -filename $filename
+    }
     if ($withAudio) {
         $audioArgs = Get-AudioCodecArgs -filename $filename -allowUntouched $false
     } else {
         $audioArgs = "-an"
     }
 
-    $gpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $true -hdrMode $hdrMode -ratio $parsedRatio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-    $cpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $false -hdrMode $hdrMode -ratio $parsedRatio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
+    $gpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $true -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
+    $cpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $false -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
     Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -cpuCommand $cpuCommand -outputFilename $tempFilename
     Write-Host "DONE: Speed-up video"
     
-    $fileSizeBytes = (Get-Item $tempFilename).Length
+    $fileSizeBytes = (Get-Item -LiteralPath $tempFilename).Length
     $maxSizeBytes = 180MB
     if ($fileSizeBytes -lt $maxSizeBytes) {
         Write-Host "The Speed-up video is already under 180MB. No need to process."
-        Rename-Item -Path $tempFilename -NewName $outputFilename
+        Rename-Item -LiteralPath $tempFilename -NewName $outputFilename
         Write-Host "DONE: output file name is " $outputFilename
         exit
     }
@@ -915,7 +1004,7 @@ function AllInOne {
     Write-Host "Running commands: $finalCommand"
     Invoke-Expression $finalCommand
     Write-Host "DONE: output file name is " $outputFilename
-    Remove-Item $tempFilename -Force
+    Remove-Item -LiteralPath $tempFilename -Force
 }
 
 function Show-Menu {
@@ -1005,7 +1094,7 @@ $filename = Read-Host "Enter the filename of the video"
 if (-not ($filename -match "\.\w+$")) {
     $filename += ".mp4"
 }
-if (-not (Test-Path $filename)) {
+if (-not (Test-Path -LiteralPath $filename)) {
     Write-Host "File not found. Please make sure the file exists and try again."
     exit
 }
