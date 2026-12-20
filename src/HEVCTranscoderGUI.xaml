@@ -1,0 +1,833 @@
+<Window
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStartupLocation="Manual"
+        UseLayoutRounding="True"
+        WindowStyle="SingleBorderWindow"
+        Width="1000" Height="800"
+        MinWidth="760" MinHeight="480"
+        AllowDrop="True"
+        FontFamily="Segoe UI"
+        FontSize="13"
+        Title="HEVC Transcoder">
+    <!-- No Windows title bar: the top bar below is drawn by the app (same as winutil) -->
+    <WindowChrome.WindowChrome>
+        <WindowChrome CaptionHeight="0" CornerRadius="10" ResizeBorderThickness="6" UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+    <Window.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="{DynamicResource CMainGradientTopColor}" Offset="0"/>
+            <GradientStop Color="{DynamicResource CMainGradientBottomColor}" Offset="1"/>
+        </LinearGradientBrush>
+    </Window.Background>
+
+    <Window.Resources>
+        <!-- Colours are set from PowerShell (Set-AppTheme), every colour below is a DynamicResource -->
+        <BooleanToVisibilityConverter x:Key="BoolToVisibility"/>
+
+        <!-- Styles copied from winutil (MIT, CT Tech Group LLC), sizes written in directly -->
+        <Style TargetType="ToolTip">
+            <Setter Property="Background" Value="{DynamicResource ToolTipBackgroundColor}"/>
+            <Setter Property="Foreground" Value="{DynamicResource MainForegroundColor}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
+            <Setter Property="MaxWidth" Value="320"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+        </Style>
+
+        <Style TargetType="{x:Type MenuItem}">
+            <Setter Property="Background" Value="{DynamicResource MainBackgroundColor}"/>
+            <Setter Property="Foreground" Value="{DynamicResource MainForegroundColor}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Padding" Value="6,4,6,4"/>
+            <Setter Property="BorderThickness" Value="0"/>
+        </Style>
+
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource MainForegroundColor}"/>
+        </Style>
+
+        <!-- Section titles ("INPUT", "OUTPUT", ...) -->
+        <Style x:Key="SectionTitle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource LabelboxForegroundColor}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,0,0,8"/>
+        </Style>
+
+        <!-- Small label above a field -->
+        <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource MutedForegroundColor}"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="Margin" Value="2,0,0,4"/>
+        </Style>
+
+        <!-- Secondary text (file details, notes) -->
+        <Style x:Key="MutedText" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource MutedForegroundColor}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+
+        <!-- A field = label + control, fields flow in a WrapPanel -->
+        <Style x:Key="Field" TargetType="StackPanel">
+            <Setter Property="Width" Value="440"/>
+            <Setter Property="Margin" Value="0,0,16,10"/>
+        </Style>
+
+        <!-- Card (winutil "BorderStyle") -->
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource SurfaceBackgroundColor}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="Padding" Value="16,12"/>
+            <Setter Property="Margin" Value="0,0,0,10"/>
+            <Setter Property="Effect">
+                <Setter.Value>
+                    <DropShadowEffect ShadowDepth="2" BlurRadius="10" Opacity="{DynamicResource BorderOpacity}" Color="{DynamicResource CBorderColor}"/>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Icon button in the top bar (winutil "HoverButtonStyle") -->
+        <Style TargetType="Button" x:Key="IconButton">
+            <Setter Property="Foreground" Value="{DynamicResource MainForegroundColor}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="Width" Value="38"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Name="IconBorder" Background="{TemplateBinding Background}" CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="IconBorder" Property="Background" Value="{DynamicResource ButtonBackgroundMouseoverColor}"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Normal button (winutil "Button") -->
+        <Style TargetType="Button">
+            <Setter Property="Foreground" Value="{DynamicResource ButtonForegroundColor}"/>
+            <Setter Property="Background" Value="{DynamicResource ButtonBackgroundColor}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="MinWidth" Value="96"/>
+            <Setter Property="Padding" Value="12,0"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Name="BackgroundBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BackgroundBorder" Property="Background" Value="{DynamicResource ButtonBackgroundMouseoverColor}"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="BackgroundBorder" Property="Background" Value="{DynamicResource ButtonBackgroundPressedColor}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="BackgroundBorder" Property="Opacity" Value="0.45"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Main action button (Start) -->
+        <Style x:Key="AccentButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Foreground" Value="{DynamicResource AccentForegroundColor}"/>
+            <Setter Property="Background" Value="{DynamicResource ToggleButtonOnColor}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ToggleButtonOnColor}"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="MinWidth" Value="140"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Name="BackgroundBorder" Background="{TemplateBinding Background}" CornerRadius="6">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BackgroundBorder" Property="Opacity" Value="0.88"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="BackgroundBorder" Property="Opacity" Value="0.75"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="BackgroundBorder" Property="Opacity" Value="0.4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Text-only button that looks like a link -->
+        <Style x:Key="LinkButton" TargetType="Button">
+            <Setter Property="Foreground" Value="{DynamicResource LinkForegroundColor}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <TextBlock Name="LinkText" Text="{TemplateBinding Content}" Foreground="{TemplateBinding Foreground}" TextDecorations="Underline"/>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="LinkText" Property="Foreground" Value="{DynamicResource LinkHoverForegroundColor}"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Mode tabs in the top bar (winutil "TabToggleButton") -->
+        <Style x:Key="TabToggleButton" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource MainForegroundColor}"/>
+            <Setter Property="Background" Value="{DynamicResource ButtonBackgroundColor}"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Margin" Value="0,0,6,0"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border Name="ButtonGlow" Background="{TemplateBinding Background}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="6">
+                            <Border Name="BackgroundBorder" Background="{TemplateBinding Background}" CornerRadius="6">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12,0"/>
+                            </Border>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="BackgroundBorder" Property="Background" Value="{DynamicResource ButtonBackgroundMouseoverColor}"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="ButtonGlow" Property="BorderBrush" Value="{DynamicResource ToggleButtonOnColor}"/>
+                                <Setter TargetName="ButtonGlow" Property="BorderThickness" Value="2"/>
+                                <Setter TargetName="BackgroundBorder" Property="Background" Value="{DynamicResource ButtonBackgroundSelectedColor}"/>
+                                <Setter Property="FontWeight" Value="SemiBold"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ButtonGlow" Property="Opacity" Value="0.5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Show / hide log toggle -->
+        <Style x:Key="ExpanderToggle" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource LinkForegroundColor}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <StackPanel Orientation="Horizontal" Background="Transparent">
+                            <TextBlock Name="Arrow" FontFamily="Segoe MDL2 Assets" FontSize="10" Text="&#xE76C;" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{TemplateBinding Foreground}"/>
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Arrow" Property="Text" Value="&#xE70D;"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- ComboBox (winutil) -->
+        <Style x:Key="ComboBoxToggleButtonStyle" TargetType="ToggleButton">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border Background="{TemplateBinding Background}" BorderThickness="0">
+                            <ContentPresenter/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Foreground" Value="{DynamicResource ComboBoxForegroundColor}"/>
+            <Setter Property="Background" Value="{DynamicResource ComboBoxBackgroundColor}"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <Border Name="OuterBorder" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="6" Background="{TemplateBinding Background}">
+                                <ToggleButton Name="ToggleButton"
+                                              Style="{StaticResource ComboBoxToggleButtonStyle}"
+                                              Background="Transparent"
+                                              IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                              ClickMode="Press">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{TemplateBinding SelectionBoxItem}" Foreground="{TemplateBinding Foreground}"
+                                                   TextTrimming="CharacterEllipsis" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="10,0,4,0"/>
+                                        <Path Grid.Column="1" Data="M 0,0 L 8,0 L 4,5 Z" Fill="{TemplateBinding Foreground}"
+                                              Width="8" Height="5" VerticalAlignment="Center" Stretch="Uniform" Margin="4,0,10,0"/>
+                                    </Grid>
+                                </ToggleButton>
+                            </Border>
+                            <Popup Name="Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" Focusable="False" AllowsTransparency="True" PopupAnimation="Slide">
+                                <Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
+                                        Background="{TemplateBinding Background}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="6" Margin="0,2,0,0">
+                                    <ScrollViewer MaxHeight="320">
+                                        <ItemsPresenter HorizontalAlignment="Stretch" Margin="4"/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="OuterBorder" Property="BorderBrush" Value="{DynamicResource ToggleButtonOnColor}"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="OuterBorder" Property="Opacity" Value="0.5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="ComboBoxItem">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource ComboBoxForegroundColor}"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBoxItem">
+                        <Border Name="ItemBorder" Background="{TemplateBinding Background}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource ButtonBackgroundMouseoverColor}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource ButtonBackgroundSelectedColor}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- TextBox (winutil) -->
+        <Style TargetType="TextBox">
+            <Setter Property="Background" Value="{DynamicResource ComboBoxBackgroundColor}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource BorderColor}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Foreground" Value="{DynamicResource MainForegroundColor}"/>
+            <Setter Property="CaretBrush" Value="{DynamicResource MainForegroundColor}"/>
+            <Setter Property="Padding" Value="8,0"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Border Name="TextBorder" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
+                            <ScrollViewer Name="PART_ContentHost" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="TextBorder" Property="BorderBrush" Value="{DynamicResource ToggleButtonOnColor}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Scrollbar (winutil): own templates for vertical and horizontal, the thumb is a rounded bar -->
+        <Style x:Key="ScrollThumbs" TargetType="{x:Type Thumb}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="{x:Type Thumb}">
+                        <Border CornerRadius="4" Background="{TemplateBinding Background}"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <ControlTemplate x:Key="VerticalScrollBarTemplate" TargetType="{x:Type ScrollBar}">
+            <Grid Background="{TemplateBinding Background}">
+                <Track Name="PART_Track" Orientation="Vertical" IsDirectionReversed="True" Focusable="False">
+                    <Track.Thumb>
+                        <Thumb Name="Thumb" Background="{TemplateBinding Foreground}" Style="{StaticResource ScrollThumbs}" Margin="1,0"/>
+                    </Track.Thumb>
+                    <Track.IncreaseRepeatButton>
+                        <RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False"/>
+                    </Track.IncreaseRepeatButton>
+                    <Track.DecreaseRepeatButton>
+                        <RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False"/>
+                    </Track.DecreaseRepeatButton>
+                </Track>
+            </Grid>
+            <ControlTemplate.Triggers>
+                <Trigger SourceName="Thumb" Property="IsMouseOver" Value="True">
+                    <Setter TargetName="Thumb" Property="Background" Value="{DynamicResource ScrollBarHoverColor}"/>
+                </Trigger>
+                <Trigger SourceName="Thumb" Property="IsDragging" Value="True">
+                    <Setter TargetName="Thumb" Property="Background" Value="{DynamicResource ScrollBarDraggingColor}"/>
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+        <ControlTemplate x:Key="HorizontalScrollBarTemplate" TargetType="{x:Type ScrollBar}">
+            <Grid Background="{TemplateBinding Background}">
+                <Track Name="PART_Track" Orientation="Horizontal" IsDirectionReversed="False" Focusable="False">
+                    <Track.Thumb>
+                        <Thumb Name="Thumb" Background="{TemplateBinding Foreground}" Style="{StaticResource ScrollThumbs}" Margin="0,1"/>
+                    </Track.Thumb>
+                    <Track.IncreaseRepeatButton>
+                        <RepeatButton Command="ScrollBar.PageRightCommand" Opacity="0" Focusable="False"/>
+                    </Track.IncreaseRepeatButton>
+                    <Track.DecreaseRepeatButton>
+                        <RepeatButton Command="ScrollBar.PageLeftCommand" Opacity="0" Focusable="False"/>
+                    </Track.DecreaseRepeatButton>
+                </Track>
+            </Grid>
+            <ControlTemplate.Triggers>
+                <Trigger SourceName="Thumb" Property="IsMouseOver" Value="True">
+                    <Setter TargetName="Thumb" Property="Background" Value="{DynamicResource ScrollBarHoverColor}"/>
+                </Trigger>
+                <Trigger SourceName="Thumb" Property="IsDragging" Value="True">
+                    <Setter TargetName="Thumb" Property="Background" Value="{DynamicResource ScrollBarDraggingColor}"/>
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+        <Style TargetType="{x:Type ScrollBar}">
+            <Setter Property="Foreground" Value="{DynamicResource ScrollBarBackgroundColor}"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Width" Value="10"/>
+            <Setter Property="MinWidth" Value="10"/>
+            <Setter Property="Height" Value="Auto"/>
+            <Setter Property="Template" Value="{StaticResource VerticalScrollBarTemplate}"/>
+            <Style.Triggers>
+                <Trigger Property="Orientation" Value="Horizontal">
+                    <Setter Property="Width" Value="Auto"/>
+                    <Setter Property="MinWidth" Value="0"/>
+                    <Setter Property="Height" Value="10"/>
+                    <Setter Property="MinHeight" Value="10"/>
+                    <Setter Property="Template" Value="{StaticResource HorizontalScrollBarTemplate}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <!-- The square where a vertical and a horizontal scrollbar meet (e.g. in the log) uses this Windows colour, transparent here -->
+        <SolidColorBrush x:Key="{x:Static SystemColors.ControlBrushKey}" Color="Transparent"/>
+
+        <!-- ProgressBar (winutil "RoundedProgressBarStyle") -->
+        <Style x:Key="RoundedProgressBar" TargetType="ProgressBar">
+            <Setter Property="Foreground" Value="{DynamicResource ProgressBarForegroundColor}"/>
+            <Setter Property="Height" Value="12"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ProgressBar">
+                        <Border CornerRadius="6" Background="{DynamicResource MainBackgroundColor}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1">
+                            <Grid ClipToBounds="True">
+                                <Border Name="PART_Track" CornerRadius="6" Background="Transparent"/>
+                                <Border Name="PART_Indicator" CornerRadius="6" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left"/>
+                            </Grid>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>  <!-- top bar -->
+            <RowDefinition Height="*"/>     <!-- input, output, options -->
+            <RowDefinition Height="Auto"/>  <!-- start, progress, log -->
+        </Grid.RowDefinitions>
+
+        <!-- ===================== Top bar: title, mode tabs, theme / settings / window buttons ===================== -->
+        <Border Name="TopBar" Grid.Row="0" Background="Transparent" Padding="14,10,8,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
+                    <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="20" Text="&#xE714;" Foreground="{DynamicResource ToggleButtonOnColor}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                    <TextBlock Text="HEVC Transcoder" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ToggleButton Name="ModeReduceTab"   Style="{StaticResource TabToggleButton}" Content="Reduce quality"/>
+                    <ToggleButton Name="ModeWhatsAppTab" Style="{StaticResource TabToggleButton}" Content="WhatsApp 180MB"/>
+                    <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Speed up"/>
+                    <ToggleButton Name="ModeAllInOneTab" Style="{StaticResource TabToggleButton}" Content="All in one"/>
+                    <ToggleButton Name="ModeMergeTab"    Style="{StaticResource TabToggleButton}" Content="Merge Library"/>
+                </StackPanel>
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button Name="ThemeButton" Style="{StaticResource IconButton}" Content="&#xF08C;" ToolTip="Theme"/>
+                    <Popup Name="ThemePopup" StaysOpen="False" PlacementTarget="{Binding ElementName=ThemeButton}" Placement="Bottom" AllowsTransparency="True">
+                        <Border Background="{DynamicResource MainBackgroundColor}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="6" Padding="4">
+                            <StackPanel>
+                                <MenuItem Name="AutoThemeMenuItem"  Header="Auto (follow Windows)"/>
+                                <MenuItem Name="DarkThemeMenuItem"  Header="Dark"/>
+                                <MenuItem Name="LightThemeMenuItem" Header="Light"/>
+                            </StackPanel>
+                        </Border>
+                    </Popup>
+
+                    <Button Name="SettingsButton" Style="{StaticResource IconButton}" Content="&#xE713;" ToolTip="Settings"/>
+                    <Popup Name="SettingsPopup" StaysOpen="False" PlacementTarget="{Binding ElementName=SettingsButton}" Placement="Bottom" AllowsTransparency="True">
+                        <Border Background="{DynamicResource MainBackgroundColor}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="1" CornerRadius="6" Padding="4" MinWidth="300">
+                            <StackPanel>
+                                <TextBlock Text="Encoder" Style="{StaticResource FieldLabel}" Margin="8,4,0,2"/>
+                                <MenuItem Name="EncoderAutoMenuItem" Header="Auto: Intel GPU, with CPU fallback" IsCheckable="True"/>
+                                <MenuItem Name="EncoderCpuMenuItem"  Header="CPU only (libx265)" IsCheckable="True"/>
+                                <Separator/>
+                                <MenuItem Name="RememberMenuItem" Header="Remember my choices" IsCheckable="True"
+                                          ToolTip="Saves the output folder and the last used options in %AppData%\HEVCTranscoder\settings.json. Theme, encoder and this setting are always saved there."/>
+                                <Separator/>
+                                <MenuItem Name="FfmpegVersionMenuItem" Header="FFmpeg" IsEnabled="False"/>
+                                <MenuItem Name="UpdateFfmpegMenuItem" Header="Update FFmpeg now (needs administrator)"/>
+                                <Separator/>
+                                <MenuItem Name="AboutMenuItem"  Header="About"/>
+                                <MenuItem Name="GitHubMenuItem" Header="Open GitHub page"/>
+                            </StackPanel>
+                        </Border>
+                    </Popup>
+
+                    <Button Name="MinimizeButton" Style="{StaticResource IconButton}" FontSize="11" Content="&#xE921;" ToolTip="Minimize"/>
+                    <Button Name="MaximizeButton" Style="{StaticResource IconButton}" FontSize="11" Content="&#xE922;" ToolTip="Maximize"/>
+                    <Button Name="CloseButton"    Style="{StaticResource IconButton}" FontSize="11" Content="&#xE8BB;" ToolTip="Close"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ===================== Input, output, options ===================== -->
+        <!-- Only this middle part scrolls; the top bar and the Start / progress part always stay visible -->
+        <!-- The first 4 tabs: one input video -->
+        <ScrollViewer Name="SingleVideoPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0">
+            <StackPanel Margin="0,0,10,2">
+
+                <!-- Input -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="INPUT VIDEO" Style="{StaticResource SectionTitle}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Name="InputPathBox" Grid.Column="0" ToolTip="Type or paste the path of the video and press Enter"/>
+                            <!-- Placeholder text, only visible while the box is empty -->
+                            <TextBlock Name="InputPlaceholderText" Grid.Column="0" IsHitTestVisible="False" Margin="10,0,0,0" VerticalAlignment="Center"
+                                       Style="{StaticResource MutedText}"
+                                       Text="Type or paste a video path and press Enter, click Browse, or drag a video onto this window"
+                                       Visibility="{Binding Text.IsEmpty, ElementName=InputPathBox, Converter={StaticResource BoolToVisibility}}"/>
+                            <Button Name="BrowseButton" Grid.Column="1" Margin="8,0,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE838;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                    <TextBlock Text="Browse..." VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <TextBlock Name="InputInfoText" Style="{StaticResource MutedText}" Margin="2,8,0,0" Text="No video selected."/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Output -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="OUTPUT" Style="{StaticResource SectionTitle}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock TextWrapping="Wrap">
+                                    <Run Text="Output folder will be: " Foreground="{DynamicResource MutedForegroundColor}"/>
+                                    <Run Name="OutputFolderRun" Text="(same folder as the input video)"/>
+                                </TextBlock>
+                                <TextBlock TextWrapping="Wrap" Margin="0,4,0,0">
+                                    <Run Text="File name: " Foreground="{DynamicResource MutedForegroundColor}"/>
+                                    <Run Name="OutputFileRun" Text="-"/>
+                                </TextBlock>
+                                <Button Name="UseInputFolderButton" Style="{StaticResource LinkButton}" Content="Use the input video's folder" HorizontalAlignment="Left" Margin="0,6,0,0" Visibility="Collapsed"/>
+                            </StackPanel>
+                            <Button Name="ChangeOutputButton" Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Top">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xED25;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                    <TextBlock Text="Change..." VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Options -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="OPTIONS" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock Name="ModeDescriptionText" Style="{StaticResource MutedText}" Margin="2,0,0,12"/>
+                        <WrapPanel Name="OptionsPanel">
+                            <StackPanel Name="RatioField" Style="{StaticResource Field}">
+                                <TextBlock Text="Speed up ratio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="RatioCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="QualityField" Style="{StaticResource Field}">
+                                <TextBlock Text="Video quality" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="QualityCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="CustomCrfField" Style="{StaticResource Field}">
+                                <TextBlock Text="CRF value (1 to 51, higher value means more compression)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Name="CustomCrfBox" Text="28"/>
+                            </StackPanel>
+                            <StackPanel Name="HdrField" Style="{StaticResource Field}">
+                                <TextBlock Name="HdrLabel" Text="The video is detected as HDR" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="HdrCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="PresetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="PresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="FpsField" Style="{StaticResource Field}">
+                                <TextBlock Name="FpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="FpsCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="VfrTypeField" Style="{StaticResource Field}">
+                                <TextBlock Text="VFR type" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="VfrTypeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="AudioIncludeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Include audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="AudioIncludeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="AudioCodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="AudioCodecCombo"/>
+                            </StackPanel>
+                        </WrapPanel>
+                        <TextBlock Name="OptionsNoteText" Style="{StaticResource MutedText}" Margin="2,0,0,4"/>
+
+                        <!-- Encoder that will be used -->
+                        <Border Background="{DynamicResource MainBackgroundColor}" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE950;" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="{DynamicResource ToggleButtonOnColor}"/>
+                                <TextBlock Name="EncoderText" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- The "Merge Library" tab: a folder of videos (same as Merger.ps1) -->
+        <ScrollViewer Name="MergePanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0" Visibility="Collapsed">
+            <StackPanel Margin="0,0,10,2">
+
+                <!-- Library -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="INPUT LIBRARY" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock Style="{StaticResource MutedText}" Margin="2,0,0,10"
+                                   Text="All videos of a folder and its subfolders, in human order (1. 2. ... 9. 10., not machine order), merged into 8-bit HEVC: one file, or one file per top-level folder, with a chapter for every video and the subtitles."/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Name="MergeLibraryBox" Grid.Column="0" ToolTip="Type or paste the path of the library folder and press Enter"/>
+                            <TextBlock Name="MergeLibraryPlaceholderText" Grid.Column="0" IsHitTestVisible="False" Margin="10,0,0,0" VerticalAlignment="Center"
+                                       Style="{StaticResource MutedText}"
+                                       Text="Type or paste a folder path and press Enter, click Browse, or drag a folder onto this window"
+                                       Visibility="{Binding Text.IsEmpty, ElementName=MergeLibraryBox, Converter={StaticResource BoolToVisibility}}"/>
+                            <Button Name="MergeBrowseButton" Grid.Column="1" Margin="8,0,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE838;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                    <TextBlock Text="Browse..." VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <TextBlock Name="MergeInfoText" Style="{StaticResource MutedText}" Margin="2,8,0,0" Text="No library selected."/>
+                        <!-- The videos in merge order -->
+                        <TextBox Name="MergeListBox" Height="150" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="NoWrap"
+                                 VerticalContentAlignment="Top" Padding="8,6" FontFamily="Consolas" FontSize="12"
+                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Output -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="OUTPUT" Style="{StaticResource SectionTitle}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock TextWrapping="Wrap">
+                                    <Run Text="Output folder will be: " Foreground="{DynamicResource MutedForegroundColor}"/>
+                                    <Run Name="MergeOutputFolderRun" Text="(the folder that contains the library)"/>
+                                </TextBlock>
+                                <TextBlock TextWrapping="Wrap" Margin="0,4,0,0">
+                                    <Run Text="File names: " Foreground="{DynamicResource MutedForegroundColor}"/>
+                                    <Run Name="MergeOutputFilesRun" Text="-"/>
+                                </TextBlock>
+                                <Button Name="MergeDefaultOutputButton" Style="{StaticResource LinkButton}" Content="Use the folder that contains the library" HorizontalAlignment="Left" Margin="0,6,0,0" Visibility="Collapsed"/>
+                            </StackPanel>
+                            <Button Name="MergeChangeOutputButton" Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Top">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xED25;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                    <TextBlock Text="Change..." VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Options -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="OPTIONS" Style="{StaticResource SectionTitle}"/>
+                        <WrapPanel Name="MergeOptionsPanel">
+                            <StackPanel Name="MergeModeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Merge mode" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeModeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeOutputField" Style="{StaticResource Field}">
+                                <TextBlock Text="Output" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeOutputCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeSubtitleField" Style="{StaticResource Field}">
+                                <TextBlock Text="Subtitles" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeSubtitleCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeRatioField" Style="{StaticResource Field}">
+                                <TextBlock Text="Speed up ratio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeRatioCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeQualityField" Style="{StaticResource Field}">
+                                <TextBlock Text="Video quality" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeQualityCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeTargetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Target size of each output file in MB (1 MB = 1,000,000 bytes)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Name="MergeTargetBox" Text="180"/>
+                            </StackPanel>
+                            <StackPanel Name="MergePresetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergePresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeFpsField" Style="{StaticResource Field}">
+                                <TextBlock Name="MergeFpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeFpsCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeVfrTypeField" Style="{StaticResource Field}">
+                                <TextBlock Text="VFR type" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeVfrTypeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeAudioIncludeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Include audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeAudioIncludeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeAudioCodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeAudioCodecCombo"/>
+                            </StackPanel>
+                        </WrapPanel>
+                        <TextBlock Name="MergeNoteText" Style="{StaticResource MutedText}" Margin="2,0,0,4"/>
+
+                        <!-- Encoder that will be used -->
+                        <Border Background="{DynamicResource MainBackgroundColor}" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE950;" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="{DynamicResource ToggleButtonOnColor}"/>
+                                <TextBlock Name="MergeEncoderText" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- ===================== Start, progress, log ===================== -->
+        <Border Grid.Row="2" Background="{DynamicResource SurfaceBackgroundColor}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="0,1,0,0" Padding="18,10,18,10">
+            <StackPanel>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <!-- Status (left) and progress details (right) on one line, the progress bar under them -->
+                    <Grid Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Name="StatusText" Grid.Row="0" Grid.Column="0" Text="Select a video to start." FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                        <TextBlock Name="ProgressDetailText" Grid.Row="0" Grid.Column="1" Style="{StaticResource MutedText}" TextWrapping="NoWrap" Margin="12,0,0,0" Text=" "/>
+                        <ProgressBar Name="ProgressBar" Grid.Row="1" Grid.ColumnSpan="2" Style="{StaticResource RoundedProgressBar}" Minimum="0" Maximum="100" Value="0" Margin="0,8,0,0"/>
+                    </Grid>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button Name="OpenFolderButton" Margin="0,0,8,0" Visibility="Collapsed">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE8DA;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                <TextBlock Text="Show output" VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Name="CancelButton" Margin="0,0,8,0" IsEnabled="False" Height="36">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE711;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                <TextBlock Text="Cancel" VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                            </StackPanel>
+                        </Button>
+                        <Button Name="StartButton" Style="{StaticResource AccentButton}" IsEnabled="False">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE768;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource AccentForegroundColor}"/>
+                                <TextBlock Text="Start" VerticalAlignment="Center" Foreground="{DynamicResource AccentForegroundColor}"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </Grid>
+                <ToggleButton Name="LogToggle" Style="{StaticResource ExpanderToggle}" Content="Log (ffmpeg commands and output)" HorizontalAlignment="Left" Margin="0,6,0,0"/>
+                <TextBox Name="LogBox" Height="120" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="NoWrap"
+                         VerticalContentAlignment="Top" Padding="8,6" FontFamily="Consolas" FontSize="12"
+                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                         Visibility="{Binding IsChecked, ElementName=LogToggle, Converter={StaticResource BoolToVisibility}}"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

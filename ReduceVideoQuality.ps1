@@ -1043,44 +1043,52 @@ function Show-Menu {
     }
 }
 
+# Installs Chocolatey and FFmpeg if needed, updates FFmpeg if it is older than $REQUIRED_FFMPEG_VER, unblocks the FFmpeg files
+# (also used by HEVCTranscoderGUI.ps1 and Merger.ps1, copied there by src\Build.ps1)
+function Install-OrUpdateFfmpeg {
+    # Ensure TLS 1.2
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+
+    # Install Chocolatey if not already installed
+    if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+        Write-Host "Installing Chocolatey..."
+        iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+    }
+
+    # Install ffmpeg-full if not already installed
+    if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+        Write-Host "Installing FFmpeg..."
+        choco install ffmpeg-full -y
+        # Read PATH again, so the just installed ffmpeg is found in this window
+        $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+    }
+
+    # Update FFmpeg only if it is older than $REQUIRED_FFMPEG_VER (choco errors silenced, e.g. when not running as administrator)
+    $requiredVersion = ConvertTo-FullVersion -versionText $REQUIRED_FFMPEG_VER
+    $installedVersionText = Get-FfmpegVersionText
+    $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
+    if (-not $installedVersionText) {
+        # ffmpeg cannot be run in this window (e.g. just installed above), so there is nothing to compare
+    } elseif (-not $installedVersion) {
+        Write-Host "FFmpeg version `"$installedVersionText`" cannot be compared with $REQUIRED_FFMPEG_VER, FFmpeg is not updated."
+    } elseif ($installedVersion -lt $requiredVersion) {
+        Write-Host "FFmpeg $installedVersionText is older than $REQUIRED_FFMPEG_VER, updating FFmpeg..."
+        try { choco upgrade ffmpeg-full -y *> $null } catch {}
+        $installedVersionText = Get-FfmpegVersionText
+        $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
+        if ((-not $installedVersion) -or ($installedVersion -lt $requiredVersion)) {
+            Write-Host "FFmpeg is still $installedVersionText, the update did not work (it may need administrator rights, or Chocolatey does not have FFmpeg $REQUIRED_FFMPEG_VER yet)."
+        }
+    }
+
+    # Unblock the FFmpeg binaries (errors silenced)
+    try { Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg-full\tools\ffmpeg\bin" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue } catch {}
+}
+
 Write-Host "WELCOME TO HEVC Transcoder output is tuned 8-bit HEVC."
 Write-Host " "
 
-# Ensure TLS 1.2
-[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-
-# Install Chocolatey if not already installed
-if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing Chocolatey..."
-    iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-}
-
-# Install ffmpeg-full if not already installed
-if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing FFmpeg..."
-    choco install ffmpeg-full -y
-}
-
-# Update FFmpeg only if it is older than $REQUIRED_FFMPEG_VER (choco errors silenced, e.g. when not running as administrator)
-$requiredVersion = ConvertTo-FullVersion -versionText $REQUIRED_FFMPEG_VER
-$installedVersionText = Get-FfmpegVersionText
-$installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
-if (-not $installedVersionText) {
-    # ffmpeg cannot be run in this window (e.g. just installed above), so there is nothing to compare
-} elseif (-not $installedVersion) {
-    Write-Host "FFmpeg version `"$installedVersionText`" cannot be compared with $REQUIRED_FFMPEG_VER, FFmpeg is not updated."
-} elseif ($installedVersion -lt $requiredVersion) {
-    Write-Host "FFmpeg $installedVersionText is older than $REQUIRED_FFMPEG_VER, updating FFmpeg..."
-    try { choco upgrade ffmpeg-full -y *> $null } catch {}
-    $installedVersionText = Get-FfmpegVersionText
-    $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
-    if ((-not $installedVersion) -or ($installedVersion -lt $requiredVersion)) {
-        Write-Host "FFmpeg is still $installedVersionText, the update did not work (it may need administrator rights, or Chocolatey does not have FFmpeg $REQUIRED_FFMPEG_VER yet)."
-    }
-}
-
-# Unblock the FFmpeg binaries (errors silenced)
-try { Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg-full\tools\ffmpeg\bin" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue } catch {}
+Install-OrUpdateFfmpeg
 
 # Detect the Intel GPU once at startup
 $gpu = Get-IntelGpu

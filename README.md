@@ -1,11 +1,13 @@
 # FFmpeg HEVC Transcoder with PowerShell GUI
 
 Make videos smaller with HEVC (H.265) on Windows: reduce the quality, make a video of exactly 180MB for WhatsApp, or speed up video and audio.
+Or merge a whole library (a folder of videos, also in nested folders) into one HEVC file with a chapter for every video and the subtitles.
 Runs on the Intel GPU (Quick Sync, `hevc_qsv`) when it can, and falls back to the CPU (`libx265`) when it cannot.
 
-Two scripts with the same options and the same ffmpeg commands:
-- `HEVCTranscoderGUI.ps1`: a window (default)
+Scripts with the same options and the same ffmpeg commands:
+- `HEVCTranscoderGUI.ps1`: a window (default), with the tab **Merge Library**
 - `ReduceVideoQuality.ps1`: text mode in the terminal (CLI only)
+- `Merger.ps1`: library merge in text mode (CLI only)
 
 ![HEVC Transcoder, dark theme, speeding up a screen recording on the Intel GPU](screenshots/gui-dark.png)
 
@@ -31,6 +33,12 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercont
 Same as above, with this line. It asks the same questions in the terminal, the output is saved in the current folder.
 ```
 Set-ExecutionPolicy Bypass -Scope Process -Force; iex ((New-Object System.Net.WebClient).DownloadString('https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/ReduceVideoQuality.ps1'))
+```
+
+### Merge a library in text mode (CLI only)
+Same as above, with this line. It asks for the library folder and the options in the terminal.
+```
+Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/Merger.ps1 | iex
 ```
 
 ## Requirements
@@ -95,7 +103,7 @@ Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180MB 
 - Option 4 writes the sped-up video to `temp.mp4` in the output folder (never the system temp folder) and deletes it at the end.
 
 ## The window
-- **Tabs:** the 4 options above.
+- **Tabs:** the 4 options above, and **Merge Library** (see [Merge a library](#merge-a-library-tab-merge-library-mergerps1)).
 - **Input video:** type or paste a path and press Enter, **Browse...**, or drag a video onto the window. The line below shows resolution, fps, codec, pixel format, duration, size, audio and HDR/SDR.
 - **Output:** "Output folder will be: ..." with **Change...**, and the file name that will be used.
 - **Encoder line:** where the encode runs and why (GPU, or CPU for 2-pass, Lossless, "CPU only", or a codec the GPU does not decode).
@@ -105,6 +113,47 @@ Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180MB 
 - **Settings (gear):** Encoder Auto (Intel GPU with CPU fallback) or CPU only; Remember my choices; installed and required FFmpeg version, Update FFmpeg now (needs administrator); About; GitHub page.
 - Settings are saved in `%AppData%\HEVCTranscoder\settings.json`: theme, encoder and "Remember my choices" always, the output folder and the last used options only if "Remember my choices" is on.
 - Differences to text mode: "Continue anyway?" for Lossless is a Yes/No dialog. If the GPU detection is not certain, the window does not ask "Prefer {GPU name}?" but uses the GPU if the test encode worked (choose CPU only in settings to avoid it).
+
+## Merge a library (tab Merge Library, Merger.ps1)
+Merges all videos of a folder and its subfolders into 8-bit HEVC MP4 (Lossless: the pixel format of the videos, for example 10-bit HDR stays 10-bit HDR): one file for the whole library, or one file per top-level folder (videos directly in the library folder then go into one file named after the library folder). In the window: choose the folder with **Browse...**, paste the path, or drag the folder onto the window.
+
+![Merge Library tab: a course in 3 top-level folders, sped up 1.5x into one file per folder, videos in human order](screenshots/gui-merge.png)
+
+**Order:** human order, not machine order: `1. 2. ... 9. 10.` (numbers are compared as numbers, letters without case). Files and subfolders of a folder are sorted together by name, so `1. Intro.mp4`, `2. Basics\`, `3. Outro.mp4` stay in this order. The list of videos in this order is shown before the merge starts. Hidden files and folders are skipped, folder links are not followed. Video files: `.mp4 .mkv .mov .m4v .webm .avi .wmv .flv .ts .m2ts .mts .mpg .mpeg`.
+
+**Modes**
+| Mode | What it makes | Runs on |
+|---|---|---|
+| Reduce quality | HEVC at the chosen quality (CRF), same as Reduce quality above | GPU with CPU fallback |
+| Speed up | Video, audio, subtitles and chapters sped up by the ratio | GPU with CPU fallback |
+| Target size (2-pass) | Each output file of the chosen size in MB (default 180). Video bitrate = MB x 8000 / duration in seconds (kbit/s), minus 128 for the audio (AAC 128k) | CPU only |
+| Lossless | Every frame bit-identical to the decoded source, the audio is AAC. Only if all videos of a file have the same size, pixel shape, pixel format and SDR/HDR, and for "every frame kept" the same frame rate (otherwise the reason is shown, for example `different sizes: 1280x720 (147 videos), 1920x1080 (1 video)`). The size is estimated first, as above | CPU only |
+
+The other options are the same as above (quality, preset, FPS, VFR type, audio), plus **Subtitles** (if any are found): No subtitles, Embedded in the MP4, Separate .vtt file, **Both** (default).
+
+**Output**
+- Name: the name of the library folder (or of the top-level folder), `.mp4`. If a file is in the way: `(1)`, `(2)`, ... (no file is overwritten).
+- Folder: the folder that contains the library, or another folder (not inside the library).
+- Size and frame rate: the most common of the videos. A video with another size, rotated, or with non-square pixels is scaled to fit, with black bars. FPS "Original" with different frame rates: the most common frame rate.
+- HDR video is tone mapped to SDR (8-bit). If an output file has HDR video, the whole file is tagged BT.709 (the colours of HD SDR video, only the tags of the SDR videos change, not the pixels). Lossless keeps every pixel as it is.
+- Audio: stereo, the sample rate of the videos if they all have the same one, otherwise 48 kHz. A video without audio gets silence, so the videos after it stay in sync. "AAC, original bitrate up to 320k" uses the highest bitrate of the videos.
+- **Chapters:** one per video, title = folder + file name, for example `2. Basics / 10. Tenth`. Chapter times are in milliseconds, so a chapter starts within 1 ms of the first frame of its video.
+
+**Subtitles**
+- Found next to the video: `<video name>.vtt`, `.srt`, `.ass`, `.ssa`, or with a language, for example `1. Intro.en.vtt`. Also text subtitle tracks inside the videos (for example in MKV). A subtitle file that is not UTF-8 is read in the Windows ANSI code page (for example windows-1252).
+- One merged subtitle per language: `en` and `eng` stay different languages, no language = `und`. A video without a subtitle of a language has no cues in it.
+- Speed up: every cue time is divided by the ratio (also decimal ratios like 1.5x and 2.5x), rounded to the millisecond, so subtitles stay in sync with the sped-up video. A cue longer than its video is cut at the end of the video.
+- **Separate .vtt file** (exact): `<output name>.vtt` for `und`, `<output name>.<language>.vtt` for the others. WebVTT keeps cue positions (`line:15%`), voice tags (`<v Name>`), `STYLE` and `REGION`. `.srt`, `.ass` and `.ssa` are converted to WebVTT by FFmpeg (ASS styles and positions are lost there).
+- **Embedded in the MP4** (`mov_text`): text and times are kept; cue positions and voice tags are lost (mov_text has no such fields).
+
+**How a merge works, and disk space**
+1. Every video is encoded into its own part file in `<output name>.parts` next to the output (never in the system temp folder): HEVC video, and the audio as 16-bit FLAC (lossless, so the audio is encoded to AAC only once). Free space needed in the output folder: about the size of the output for the video parts, plus the FLAC audio (measured 0.33 Mbit/s, about 150 MB per hour, for spoken course videos; music needs more, at most 1.5 Mbit/s at 48 kHz).
+2. The parts are joined: the video is copied (not encoded again), the audio is encoded to AAC, the chapters and subtitles are added. Then the parts folder is deleted.
+
+- Cancel or Ctrl+C keeps the finished parts. Start the same merge again (same library and options) to continue: finished parts are used again, only the missing ones are encoded.
+- All parts of one output file come from the same encoder (GPU or CPU): HEVC from `hevc_qsv` and `libx265` cannot be joined into one stream. If one video of a file needs the CPU (other size, rotated, non-square pixels, or a codec the GPU does not decode), the whole file is encoded on the CPU, and the reason is shown. If the GPU fails on a part, all parts of that file are encoded again on the CPU.
+- Before joining, the HEVC headers of all parts are compared; if they differ, the merge stops with a message instead of writing a broken file.
+- A part is exactly as long as its video (rounded down to the microsecond). So the last frame before a new video can be shown shorter than one frame time (a few milliseconds), and nothing drifts over hundreds of videos.
 
 ## Manual FFmpeg commands
 The basic commands behind the options (the scripts add the GPU, HDR, FPS and audio options described above):
@@ -126,6 +175,12 @@ ffmpeg -i input.mp4 -c:v libx265 -b:v 2272k -x265-params pass=2 -c:a aac -b:a 12
 ffmpeg -i input.mp4 -filter_complex "[0:v]setpts=PTS/3[v];[0:a]atempo=1.5,atempo=2[a]" -map "[v]" -map "[a]" -vcodec libx265 -crf 28 -tag:v hvc1 -movflags +faststart output.mp4
 ```
 More notes (manual install of FFmpeg, older commands): [OLD_README.md](OLD_README.md).
+
+## Development
+`Merger.ps1` and `HEVCTranscoderGUI.ps1` are built from the files in `src` by `src\Build.ps1`: it copies the shared functions from `ReduceVideoQuality.ps1` (and the merge functions into the window) into the templates, so every script stays a single file for the `irm` line. To change them, change `ReduceVideoQuality.ps1` or `src\*.template.ps1` / `src\HEVCTranscoderGUI.xaml`, then run:
+```
+powershell -ExecutionPolicy Bypass -File src\Build.ps1
+```
 
 ## Credits
 - [FFmpeg](https://ffmpeg.org), [x265](https://www.videolan.org/developers/x265.html), Intel Quick Sync Video.

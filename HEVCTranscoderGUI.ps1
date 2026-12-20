@@ -1,5 +1,8 @@
 # HEVC Transcoder (GUI)
-# Window version of ReduceVideoQuality.ps1: same options, same ffmpeg commands, output is tuned 8-bit HEVC.
+# Window version of ReduceVideoQuality.ps1 and Merger.ps1: same options, same ffmpeg commands, output is tuned 8-bit HEVC.
+#
+# HEVCTranscoderGUI.ps1 is built by src\Build.ps1 from src\HEVCTranscoderGUI.template.ps1, src\HEVCTranscoderGUI.xaml
+# and functions copied from ReduceVideoQuality.ps1 and src\Merger.template.ps1. To change it, change those files and run src\Build.ps1.
 #
 # Run (Windows PowerShell):
 #   Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/HEVCTranscoderGUI.ps1 | iex
@@ -77,6 +80,48 @@ function ConvertTo-FullVersion {
         return New-Object System.Version ([int]$matches[1]), ([int]$matches[2]), $patch
     }
     return $null
+}
+
+# Installs Chocolatey and FFmpeg if needed, updates FFmpeg if it is older than $REQUIRED_FFMPEG_VER, unblocks the FFmpeg files
+# (also used by HEVCTranscoderGUI.ps1 and Merger.ps1, copied there by src\Build.ps1)
+function Install-OrUpdateFfmpeg {
+    # Ensure TLS 1.2
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+
+    # Install Chocolatey if not already installed
+    if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+        Write-Host "Installing Chocolatey..."
+        iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+    }
+
+    # Install ffmpeg-full if not already installed
+    if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+        Write-Host "Installing FFmpeg..."
+        choco install ffmpeg-full -y
+        # Read PATH again, so the just installed ffmpeg is found in this window
+        $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+    }
+
+    # Update FFmpeg only if it is older than $REQUIRED_FFMPEG_VER (choco errors silenced, e.g. when not running as administrator)
+    $requiredVersion = ConvertTo-FullVersion -versionText $REQUIRED_FFMPEG_VER
+    $installedVersionText = Get-FfmpegVersionText
+    $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
+    if (-not $installedVersionText) {
+        # ffmpeg cannot be run in this window (e.g. just installed above), so there is nothing to compare
+    } elseif (-not $installedVersion) {
+        Write-Host "FFmpeg version `"$installedVersionText`" cannot be compared with $REQUIRED_FFMPEG_VER, FFmpeg is not updated."
+    } elseif ($installedVersion -lt $requiredVersion) {
+        Write-Host "FFmpeg $installedVersionText is older than $REQUIRED_FFMPEG_VER, updating FFmpeg..."
+        try { choco upgrade ffmpeg-full -y *> $null } catch {}
+        $installedVersionText = Get-FfmpegVersionText
+        $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
+        if ((-not $installedVersion) -or ($installedVersion -lt $requiredVersion)) {
+            Write-Host "FFmpeg is still $installedVersionText, the update did not work (it may need administrator rights, or Chocolatey does not have FFmpeg $REQUIRED_FFMPEG_VER yet)."
+        }
+    }
+
+    # Unblock the FFmpeg binaries (errors silenced)
+    try { Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg-full\tools\ffmpeg\bin" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue } catch {}
 }
 
 # Returns the HDR type of the video, read from its transfer characteristic, or "" if the video is not HDR
@@ -542,6 +587,1202 @@ $MODES = @{
     WhatsApp = @{ Tab = "ModeWhatsAppTab"; Description = "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode." }
     SpeedUp  = @{ Tab = "ModeSpeedUpTab";  Description = "Speeds up video and audio by the ratio." }
     AllInOne = @{ Tab = "ModeAllInOneTab"; Description = "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB." }
+    Merge    = @{ Tab = "ModeMergeTab";    Description = "Merges a library (a folder with videos, also in subfolders) into 8-bit HEVC, same as Merger.ps1." }
+}
+
+# Merge Library tab: the questions of Merger.ps1 as lists (same order; the long explanations are in the notes under the options)
+$MERGE_MODE_CHOICES = @(
+    @{ Text = "Reduce quality (HEVC at the chosen quality, CRF)";      Mode = "Reduce" },
+    @{ Text = "Speed up (video, audio, subtitles and chapters)";       Mode = "SpeedUp" },
+    @{ Text = "Target size (2-pass, CPU only)";                         Mode = "TargetSize" },
+    @{ Text = "Lossless (CPU only)";                                    Mode = "Lossless" }
+)
+$MERGE_SUBTITLE_CHOICES = @(
+    @{ Text = "No subtitles";                                           Mode = "none" },
+    @{ Text = "Embedded in the MP4 (positions and voice tags are lost)"; Mode = "embed" },
+    @{ Text = "Separate .vtt file next to the MP4 (exact)";             Mode = "separate" },
+    @{ Text = "Both (recommended)";                                     Mode = "both" }
+)
+#endregion
+
+
+#region ===== Merge Library: functions copied from src\Merger.template.ps1 by src\Build.ps1 =====
+# They report through Write-MergeLog, Invoke-MergeFfmpeg and Test-MergeCancelled, which this window defines below
+# (in "Background work"), so they write into the log box, show the progress and stop on Cancel.
+# Sort key for human order: numbers are compared as numbers ("2. Intro" before "10. Outro"), letters without case.
+# Every number in the name is padded with zeros to 20 digits, e.g. "10. Outro" -> "00000000000000000010. outro"
+function Get-HumanSortKey {
+    param (
+        [string]$name
+    )
+    return [regex]::Replace($name.ToLowerInvariant(), "\d+", { param($number) $number.Value.PadLeft(20, "0") })
+}
+
+# Returns the video files of a folder and of all its subfolders, in human order (Get-HumanSortKey).
+# Files and subfolders of a folder are sorted together by name, so "1. Intro.mp4", "2. Basics\", "3. Outro.mp4" stay in this order.
+# Hidden files and folders are skipped (Get-ChildItem without -Force), folder links (junctions, symbolic links) are not followed.
+function Get-LibraryVideoFiles {
+    param (
+        [string]$folder
+    )
+    $videoExtensions = @(".mp4", ".mkv", ".mov", ".m4v", ".webm", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg")
+    $videoFiles = @()
+    $items = Get-ChildItem -LiteralPath $folder | Sort-Object { Get-HumanSortKey -name $_.Name }, Name
+    foreach ($item in $items) {
+        if ($item.PSIsContainer) {
+            if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                $videoFiles += Get-LibraryVideoFiles -folder $item.FullName
+            }
+        } elseif ($videoExtensions -contains $item.Extension.ToLowerInvariant()) {
+            $videoFiles += $item.FullName
+        }
+    }
+    return $videoFiles
+}
+
+# Reads what the merge needs to know about one video with one ffprobe call. Returns $null if ffprobe finds no video
+# stream or no duration. The values:
+#   Duration          = duration in seconds as [decimal] (exact: ffprobe gives it in microseconds)
+#   VideoStreamIndex  = the first video stream that is not a cover picture (attached_pic), for -map 0:<index>
+#   Width, Height     = the size shown: swapped for a video rotated by 90 or 270 degrees (ffmpeg turns it upright)
+#   Rotated           = $true if the video has a rotation
+#   PixelAspect       = sample_aspect_ratio, "1:1" = square pixels
+#   FrameRate         = r_frame_rate, e.g. "30/1" or "30000/1001"
+#   HdrType           = "HDR10 (PQ)", "HLG" or "" (same rule as Get-HdrType)
+#   HasAudio, SampleRate, AudioBitrateKbps (0 if ffprobe cannot read it, e.g. some MKV/WebM files)
+#   SubtitleTracks    = text subtitle tracks in the video: Number (for -map 0:s:<Number>), Codec, Language ("und" if not set)
+#                       (picture subtitles like PGS or VobSub cannot be turned into text, they are not listed)
+function Get-MergeVideoInfo {
+    param (
+        [string]$filename
+    )
+    $entries = "format=duration:stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,r_frame_rate,pix_fmt,color_transfer,sample_rate,bit_rate:stream_disposition=attached_pic:stream_tags=language:stream_side_data=rotation"
+    $json = ffprobe -v error -show_entries $entries -of json "$filename" | Out-String
+    try {
+        $probe = $json | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $video = $probe.streams | Where-Object { $_.codec_type -eq "video" -and $_.disposition.attached_pic -ne 1 } | Select-Object -First 1
+    $duration = [decimal]0
+    $durationRead = [decimal]::TryParse([string]$probe.format.duration, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$duration)
+    if ((-not $video) -or (-not $durationRead) -or $duration -le 0) {
+        return $null
+    }
+
+    $rotation = 0
+    foreach ($sideData in $video.side_data_list) {
+        if ($null -ne $sideData.rotation) {
+            $rotation = [int]$sideData.rotation
+        }
+    }
+    $width = [int]$video.width
+    $height = [int]$video.height
+    if ([math]::Abs($rotation) % 180 -eq 90) {
+        $width = [int]$video.height
+        $height = [int]$video.width
+    }
+
+    $hdrType = ""
+    if ($video.color_transfer -eq "smpte2084") {
+        $hdrType = "HDR10 (PQ)"
+    } elseif ($video.color_transfer -eq "arib-std-b67") {
+        $hdrType = "HLG"
+    }
+
+    $audio = $probe.streams | Where-Object { $_.codec_type -eq "audio" } | Select-Object -First 1
+    $audioBitrateKbps = 0
+    $bitsPerSecond = 0
+    if ($audio -and [int]::TryParse([string]$audio.bit_rate, [ref]$bitsPerSecond)) {
+        $audioBitrateKbps = [math]::Floor($bitsPerSecond / 1000)
+    }
+
+    $subtitleTracks = @()
+    $subtitleNumber = 0
+    foreach ($stream in ($probe.streams | Where-Object { $_.codec_type -eq "subtitle" })) {
+        if ($stream.codec_name -in @("subrip", "ass", "ssa", "mov_text", "webvtt", "text")) {
+            $language = "und"
+            if ($stream.tags.language) {
+                $language = ([string]$stream.tags.language).ToLowerInvariant()
+            }
+            $subtitleTracks += @{ Number = $subtitleNumber; Codec = $stream.codec_name; Language = $language }
+        }
+        $subtitleNumber++
+    }
+
+    return @{
+        Path             = $filename
+        Duration         = $duration
+        VideoStreamIndex = [int]$video.index
+        VideoCodec       = $video.codec_name
+        Width            = $width
+        Height           = $height
+        Rotated          = ($rotation -ne 0)
+        PixelAspect      = [string]$video.sample_aspect_ratio
+        PixelFormat      = $video.pix_fmt
+        ColorTransfer    = [string]$video.color_transfer
+        FrameRate        = $video.r_frame_rate
+        HdrType          = $hdrType
+        HasAudio         = [bool]$audio
+        SampleRate       = [string]$audio.sample_rate
+        AudioBitrateKbps = $audioBitrateKbps
+        SubtitleTracks   = $subtitleTracks
+        SizeBytes        = (Get-Item -LiteralPath $filename).Length
+        LastWriteTicks   = (Get-Item -LiteralPath $filename).LastWriteTimeUtc.Ticks
+    }
+}
+
+# Splits the videos into output files:
+#   perFolder $false = one output file for the whole library, named after the library folder
+#   perFolder $true  = one output file per top-level folder, named after the folder;
+#                      videos directly in the library folder go together into one file named after the library folder
+# Returns a list of @{ Name; Videos } (Videos in human order)
+function Get-MergeGroups {
+    param (
+        [string]$libraryFolder,
+        [string[]]$videoFiles,
+        [bool]$perFolder
+    )
+    # "D:\" -> "D", so a library that is a whole drive still gives a file name
+    $libraryName = (Split-Path $libraryFolder -Leaf).TrimEnd("\").Replace(":", "")
+    if (-not $perFolder) {
+        return ,@(@{ Name = $libraryName; Videos = $videoFiles })
+    }
+    $groups = [ordered]@{}
+    foreach ($videoFile in $videoFiles) {
+        $relativePath = $videoFile.Substring($libraryFolder.TrimEnd("\").Length + 1)
+        $groupName = $libraryName
+        if ($relativePath.Contains("\")) {
+            $groupName = $relativePath.Split("\")[0]
+        }
+        if (-not $groups.Contains($groupName)) {
+            $groups[$groupName] = @()
+        }
+        $groups[$groupName] += $videoFile
+    }
+    return ,@($groups.Keys | ForEach-Object { @{ Name = $_; Videos = $groups[$_] } })
+}
+
+# The most common value of a list (if several values are equally common, the one that comes first in the list)
+function Get-MostCommonValue {
+    param (
+        [object[]]$values
+    )
+    $counts = [ordered]@{}
+    foreach ($value in $values) {
+        $counts["$value"] = $counts["$value"] + 1
+    }
+    $mostCommon = $null
+    foreach ($key in $counts.Keys) {
+        if ($null -eq $mostCommon -or $counts[$key] -gt $counts[$mostCommon]) {
+            $mostCommon = $key
+        }
+    }
+    return $mostCommon
+}
+
+# The format every part of one output file gets, from its videos:
+#   Width, Height   = the most common size (a video with another size is scaled to fit, with black bars)
+#   FrameRate       = the most common frame rate; MixedFrameRates = $true if the videos have different frame rates
+#   SampleRate      = the audio sample rate of the videos if they all have the same one, otherwise 48000
+#   HasAudio        = $true if at least one video has audio
+function Get-MergeVideoFormat {
+    param (
+        [object[]]$videoInfos
+    )
+    $size = Get-MostCommonValue -values @($videoInfos | ForEach-Object { "$($_.Width)x$($_.Height)" })
+    $frameRates = @($videoInfos | ForEach-Object { $_.FrameRate } | Select-Object -Unique)
+    $sampleRates = @($videoInfos | Where-Object { $_.HasAudio } | ForEach-Object { $_.SampleRate } | Select-Object -Unique)
+    $sampleRate = "48000"
+    if ($sampleRates.Count -eq 1) {
+        $sampleRate = $sampleRates[0]
+    }
+    return @{
+        Width           = [int]$size.Split("x")[0]
+        Height          = [int]$size.Split("x")[1]
+        FrameRate       = Get-MostCommonValue -values @($videoInfos | ForEach-Object { $_.FrameRate })
+        MixedFrameRates = ($frameRates.Count -gt 1)
+        SampleRate      = $sampleRate
+        HasAudio        = [bool]($videoInfos | Where-Object { $_.HasAudio })
+    }
+}
+
+# Lossless joins the videos without changing a pixel, so they must have the same size, pixel shape, pixel format and
+# colour transfer (SDR / HDR), and for "Original (every frame kept)" also the same frame rate (no frame is added or dropped).
+# Returns "" if lossless is possible, otherwise the reason, e.g. "the videos have different sizes: 1280x720 (147 videos), 1920x1080 (1 video)"
+function Test-MergeLosslessPossible {
+    param (
+        [object[]]$videoInfos,
+        [bool]$keepEveryFrame
+    )
+    $checks = [ordered]@{
+        "sizes"               = @($videoInfos | ForEach-Object { "$($_.Width)x$($_.Height)" })
+        "pixel shapes"        = @($videoInfos | ForEach-Object { $_.PixelAspect })
+        "pixel formats"       = @($videoInfos | ForEach-Object { $_.PixelFormat })
+        "colour transfers"    = @($videoInfos | ForEach-Object { $_.ColorTransfer })
+    }
+    if ($keepEveryFrame) {
+        $checks["frame rates"] = @($videoInfos | ForEach-Object { $_.FrameRate })
+    }
+    foreach ($checkName in $checks.Keys) {
+        $groups = @($checks[$checkName] | Group-Object)
+        if ($groups.Count -gt 1) {
+            $valueTexts = $groups | ForEach-Object {
+                if ($_.Count -eq 1) { "$($_.Name) (1 video)" } else { "$($_.Name) ($($_.Count) videos)" }
+            }
+            return "the videos have different $($checkName): $($valueTexts -join ', ')"
+        }
+    }
+    return ""
+}
+
+# AAC bitrate for "AAC, highest original bitrate of the videos, up to 320k": the highest audio bitrate of the videos,
+# at most 320k (same rule as Get-AacBitrateKbps; if the bitrate of a video cannot be read, 320k is used)
+function Get-MergeAacBitrateKbps {
+    param (
+        [object[]]$videoInfos
+    )
+    $audioInfos = @($videoInfos | Where-Object { $_.HasAudio })
+    if ($audioInfos | Where-Object { $_.AudioBitrateKbps -eq 0 }) {
+        return 320
+    }
+    $highestKbps = 0
+    foreach ($info in $audioInfos) {
+        $highestKbps = [math]::Max($highestKbps, $info.AudioBitrateKbps)
+    }
+    return [math]::Min(320, $highestKbps)
+}
+
+# Seconds as text with 6 decimals (microseconds) and a "." whatever the Windows number format is, e.g. "658.610771"
+function Format-DecimalSeconds {
+    param (
+        [decimal]$seconds
+    )
+    return $seconds.ToString("0.000000", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# $true if the file is valid UTF-8 (WebVTT files must be; older .srt files are often in the Windows code page, e.g. windows-1252)
+function Test-Utf8File {
+    param (
+        [string]$path
+    )
+    try {
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        [void]$strictUtf8.GetString([System.IO.File]::ReadAllBytes($path))
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# Names (without extension) of the videos in each folder: folder -> list of names (used by Get-SubtitleSources)
+function Get-FolderVideoNames {
+    param (
+        [string[]]$videoFiles
+    )
+    $folderVideoNames = @{}
+    foreach ($videoFile in $videoFiles) {
+        $folder = Split-Path $videoFile -Parent
+        if (-not $folderVideoNames.ContainsKey($folder)) {
+            $folderVideoNames[$folder] = @()
+        }
+        $folderVideoNames[$folder] += [System.IO.Path]::GetFileNameWithoutExtension($videoFile)
+    }
+    return $folderVideoNames
+}
+
+# Finds the subtitles of one video, one per language label:
+#   files next to the video: <video name>.vtt / .srt / .ass / .ssa,
+#                            or with a language between the name and the extension, e.g. "1. Intro.en.vtt" (label "en")
+#   text subtitle tracks inside the video (label = language of the track)
+# Label = the language text in lower case, "und" if there is none. "en" and "eng" are different labels.
+# A file "<name>.x.vtt" that belongs to another video "<name>.x.mp4" in the same folder is not used.
+# If a video has more than one subtitle with the same label, the first of this order is used: .vtt, .srt, .ass, .ssa, track
+# Returns an ordered hashtable: label -> @{ Kind ("vtt", "srt", "ass", "ssa", "track"); Path; TrackNumber }
+function Get-SubtitleSources {
+    param (
+        [hashtable]$videoInfo,
+        [string[]]$folderVideoNames
+    )
+    $kindOrder = @("vtt", "srt", "ass", "ssa", "track")
+    $folder = Split-Path $videoInfo.Path -Parent
+    $videoName = [System.IO.Path]::GetFileNameWithoutExtension($videoInfo.Path)
+    $candidates = @()
+    foreach ($file in (Get-ChildItem -LiteralPath $folder -File)) {
+        $kind = $file.Extension.TrimStart(".").ToLowerInvariant()
+        if ($kind -notin @("vtt", "srt", "ass", "ssa")) {
+            continue
+        }
+        $fileName = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+        if ($fileName -eq $videoName) {
+            $label = "und"
+        } elseif ($fileName.StartsWith("$videoName.")) {
+            $label = $fileName.Substring($videoName.Length + 1).ToLowerInvariant()
+        } else {
+            continue
+        }
+        # Belongs to another video with a longer name, e.g. "a.b.vtt" for "a.b.mp4" (not "a.mp4" with label "b")
+        $otherVideo = $folderVideoNames | Where-Object { $_ -ne $videoName -and $_.Length -gt $videoName.Length -and ($fileName -eq $_ -or $fileName.StartsWith("$_.")) }
+        if ($otherVideo) {
+            continue
+        }
+        $candidates += @{ Label = $label; Kind = $kind; Path = $file.FullName; TrackNumber = -1 }
+    }
+    foreach ($track in $videoInfo.SubtitleTracks) {
+        $candidates += @{ Label = $track.Language; Kind = "track"; Path = $videoInfo.Path; TrackNumber = $track.Number }
+    }
+
+    $sources = [ordered]@{}
+    foreach ($candidate in ($candidates | Sort-Object { [array]::IndexOf($kindOrder, $_.Kind) })) {
+        if (-not $sources.Contains($candidate.Label)) {
+            $sources[$candidate.Label] = $candidate
+        }
+    }
+    return $sources
+}
+
+# The subtitle labels of an output file, in the order they first appear in its parts
+function Get-MergeSubtitleLabels {
+    param (
+        [object[]]$parts
+    )
+    $labels = @()
+    foreach ($part in $parts) {
+        foreach ($label in $part.Subtitles.Keys) {
+            if ($labels -notcontains $label) {
+                $labels += $label
+            }
+        }
+    }
+    return $labels
+}
+
+# WebVTT time "hh:mm:ss.ttt" or "mm:ss.ttt" -> milliseconds
+function ConvertTo-VttMilliseconds {
+    param (
+        [string]$timestamp
+    )
+    $timeParts = $timestamp.Split(":")
+    $hours = 0
+    if ($timeParts.Count -eq 3) {
+        $hours = [long]$timeParts[0]
+    }
+    $minutes = [long]$timeParts[$timeParts.Count - 2]
+    $secondsParts = $timeParts[$timeParts.Count - 1].Split(".")
+    return ($hours * 3600000) + ($minutes * 60000) + ([long]$secondsParts[0] * 1000) + [long]$secondsParts[1]
+}
+
+# Milliseconds -> WebVTT time "hh:mm:ss.ttt" (always with hours, more than 2 digits after 99 hours)
+function Format-VttTime {
+    param (
+        [long]$milliseconds
+    )
+    $hours = [math]::Floor($milliseconds / 3600000)
+    $minutes = [math]::Floor(($milliseconds % 3600000) / 60000)
+    $seconds = [math]::Floor(($milliseconds % 60000) / 1000)
+    return "{0:00}:{1:00}:{2:00}.{3:000}" -f $hours, $minutes, $seconds, ($milliseconds % 1000)
+}
+
+# Reads a WebVTT file (format: https://www.w3.org/TR/webvtt1/). Returns $null if it does not start with "WEBVTT".
+#   HeaderBlocks = STYLE and REGION blocks (they are only allowed before the first cue)
+#   Cues         = StartMs, EndMs, Settings (e.g. "line:15%", kept as they are), Lines (the cue text)
+# Not kept: NOTE blocks (comments) and cue identifiers (the merged file numbers its cues 1, 2, 3 ...,
+# because identifiers must be unique in a file). Line ends CRLF, LF and CR are all read; a BOM is removed.
+function Read-VttFile {
+    param (
+        [string]$path
+    )
+    if (Test-Utf8File -path $path) {
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+    } else {
+        $encoding = [System.Text.Encoding]::Default
+    }
+    # BOM removed, all line ends made LF, empty lines at the end removed (else the last cue would get an empty text line)
+    $text = ([System.IO.File]::ReadAllText($path, $encoding).TrimStart([char]0xFEFF) -replace "\r\n?", "`n") -replace "\n[ \t\n]*$", ""
+    # Blocks are separated by one or more empty lines (lines with only spaces or tabs count as empty)
+    $blocks = $text -split "\n(?:[ \t]*\n)+"
+    if ($blocks[0] -notmatch "^WEBVTT(?:$|[ \t\n])") {
+        return $null
+    }
+    $timestamp = "(?:\d+:)?\d{2}:\d{2}\.\d{3}"
+    $timingPattern = "^[ \t]*($timestamp)[ \t]+-->[ \t]+($timestamp)(.*)$"
+    $headerBlocks = @()
+    $cues = New-Object System.Collections.Generic.List[object]
+    for ($i = 1; $i -lt $blocks.Count; $i++) {
+        $lines = $blocks[$i].Split("`n")
+        if ($lines[0] -match "^NOTE(?:$|[ \t])") {
+            continue
+        }
+        if ($cues.Count -eq 0 -and $lines[0] -match "^(?:STYLE|REGION)[ \t]*$") {
+            $headerBlocks += $blocks[$i]
+            continue
+        }
+        # The timing line is the first line, or the second line if the cue has an identifier
+        $timingLineNumber = 0
+        if (-not $lines[0].Contains("-->")) {
+            $timingLineNumber = 1
+        }
+        if ($timingLineNumber -ge $lines.Count) {
+            continue
+        }
+        $timing = [regex]::Match($lines[$timingLineNumber], $timingPattern)
+        if (-not $timing.Success) {
+            continue
+        }
+        $cueLines = @()
+        if ($timingLineNumber + 1 -lt $lines.Count) {
+            $cueLines = $lines[($timingLineNumber + 1)..($lines.Count - 1)]
+        }
+        $cues.Add(@{
+            StartMs  = ConvertTo-VttMilliseconds -timestamp $timing.Groups[1].Value
+            EndMs    = ConvertTo-VttMilliseconds -timestamp $timing.Groups[2].Value
+            Settings = $timing.Groups[3].Value.Trim()
+            Lines    = $cueLines
+        })
+    }
+    return @{ HeaderBlocks = $headerBlocks; Cues = $cues }
+}
+
+# Writes a text file as UTF-8 without BOM (ffmpeg reads the first line of its list and chapters files literally)
+function Write-MergeTextFile {
+    param (
+        [string]$path,
+        [string]$text
+    )
+    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Writes the merged subtitles of one label from the WebVTT file of each part (parts without one have no subtitles there):
+#   time in the output = start of the part in the output + time in the video / speed-up ratio, rounded to 1 ms
+#   (WebVTT has milliseconds; each part start is an exact sum of the part durations, so the rounding does not add up)
+#   The same is done for the timestamps inside a cue text, e.g. "<00:00:05.000>".
+#   A cue that starts after the end of its part is left out, a cue that ends after it is shortened to it.
+#   STYLE and REGION blocks of all files are put once at the top. Cues are numbered 1, 2, 3 ...
+# Returns the number of cues written
+function Write-MergedSubtitles {
+    param (
+        [object[]]$partSubtitles,
+        [decimal]$ratio,
+        [string]$path
+    )
+    $headerBlocks = @()
+    $vttFiles = @()
+    foreach ($partSubtitle in $partSubtitles) {
+        $vtt = $null
+        if ($partSubtitle.VttPath) {
+            $vtt = Read-VttFile -path $partSubtitle.VttPath
+            if (-not $vtt) {
+                Write-MergeLog "Subtitle file is not WebVTT, it is left out: $($partSubtitle.VttPath)"
+            }
+        }
+        $vttFiles += , $vtt
+        if ($vtt) {
+            foreach ($headerBlock in $vtt.HeaderBlocks) {
+                if ($headerBlocks -notcontains $headerBlock) {
+                    $headerBlocks += $headerBlock
+                }
+            }
+        }
+    }
+
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append("WEBVTT`n")
+    foreach ($headerBlock in $headerBlocks) {
+        [void]$builder.Append("`n$headerBlock`n")
+    }
+    $cueNumber = 0
+    for ($i = 0; $i -lt $partSubtitles.Count; $i++) {
+        $vtt = $vttFiles[$i]
+        if (-not $vtt) {
+            continue
+        }
+        $offsetMs = $partSubtitles[$i].OffsetSeconds * 1000
+        $partEndMs = [long][math]::Round($offsetMs + $partSubtitles[$i].DurationSeconds * 1000, 0, [MidpointRounding]::AwayFromZero)
+        $toOutputMs = { param($ms) [long][math]::Round($offsetMs + [decimal]$ms / $ratio, 0, [MidpointRounding]::AwayFromZero) }
+        foreach ($cue in $vtt.Cues) {
+            $startMs = & $toOutputMs $cue.StartMs
+            $endMs = [math]::Min((& $toOutputMs $cue.EndMs), $partEndMs)
+            if ($startMs -ge $partEndMs -or $endMs -le $startMs) {
+                continue
+            }
+            $cueText = ($cue.Lines -join "`n")
+            $cueText = [regex]::Replace($cueText, "<((?:\d+:)?\d{2}:\d{2}\.\d{3})>", {
+                param($inlineTime)
+                "<" + (Format-VttTime -milliseconds (& $toOutputMs (ConvertTo-VttMilliseconds -timestamp $inlineTime.Groups[1].Value))) + ">"
+            })
+            $cueNumber++
+            $settingsText = ""
+            if ($cue.Settings) {
+                $settingsText = " $($cue.Settings)"
+            }
+            [void]$builder.Append("`n$cueNumber`n$(Format-VttTime -milliseconds $startMs) --> $(Format-VttTime -milliseconds $endMs)$settingsText`n$cueText`n")
+        }
+    }
+    Write-MergeTextFile -path $path -text $builder.ToString()
+    return $cueNumber
+}
+
+# Writes the chapters file (FFmpeg metadata format): one chapter per part, title = folder + file name of the video
+# (in a chapter title the characters = ; # \ must be written with a "\" in front of them)
+function Write-MergeChapters {
+    param (
+        [object[]]$parts,
+        [string]$path
+    )
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append(";FFMETADATA1`n")
+    foreach ($part in $parts) {
+        $startMs = [long][math]::Round($part.OffsetSeconds * 1000, 0, [MidpointRounding]::AwayFromZero)
+        $endMs = [long][math]::Round(($part.OffsetSeconds + $part.DurationSeconds) * 1000, 0, [MidpointRounding]::AwayFromZero)
+        $title = $part.Title -replace "([=;#\\])", "\`$1"
+        [void]$builder.Append("[CHAPTER]`nTIMEBASE=1/1000`nSTART=$startMs`nEND=$endMs`ntitle=$title`n")
+    }
+    Write-MergeTextFile -path $path -text $builder.ToString()
+}
+
+# MP4 subtitle tracks need a 3-letter language code (ISO 639-2): "eng" stays "eng", "en" (or "en-US") becomes "eng",
+# anything else is "und" (the label is also written as the track title)
+function Get-Mp4LanguageCode {
+    param (
+        [string]$label
+    )
+    if ($label -match "^[a-z]{3}$") {
+        return $label
+    }
+    if ($label -match "^([a-z]{2})(?:[-_].*)?$") {
+        try {
+            return [System.Globalization.CultureInfo]::GetCultureInfo($matches[1]).ThreeLetterISOLanguageName
+        } catch {
+            return "und"
+        }
+    }
+    return "und"
+}
+
+# Output file name without extension in the output folder: "<name>", or "<name>(1)", "<name>(2)" ... if a file is in the way
+# (the .mp4, and with separate subtitles also "<name>.vtt" / "<name>.<label>.vtt"), so no existing file is overwritten
+function Get-FreeMergeOutputBase {
+    param (
+        [string]$outputFolder,
+        [string]$name,
+        [string[]]$subtitleFileEndings
+    )
+    $base = Join-Path $outputFolder $name
+    $i = 1
+    while ((Test-Path -LiteralPath "$base.mp4") -or ($subtitleFileEndings | Where-Object { Test-Path -LiteralPath "$base$_" })) {
+        $base = Join-Path $outputFolder "$name($i)"
+        $i++
+    }
+    return $base
+}
+
+# File name endings of the separate subtitle files: ".vtt" for label "und", ".<label>.vtt" for the others
+function Get-SubtitleFileEnding {
+    param (
+        [string]$label
+    )
+    if ($label -eq "und") {
+        return ".vtt"
+    }
+    return ".$label.vtt"
+}
+
+# Why a video cannot be encoded on the GPU: "" if it can. The GPU path decodes and scales nothing on the CPU, so
+# a video that needs scaling (other size than the output, rotated, non-square pixels) or a codec the Intel GPU does not
+# decode (same list as Get-UseGpu: H.264, HEVC, MPEG-2, VP9, AV1) needs the CPU.
+function Get-MergeGpuProblem {
+    param (
+        [hashtable]$videoInfo,
+        [hashtable]$format
+    )
+    if ($videoInfo.Width -ne $format.Width -or $videoInfo.Height -ne $format.Height) {
+        return "$($videoInfo.Width)x$($videoInfo.Height) is scaled to $($format.Width)x$($format.Height)"
+    }
+    if ($videoInfo.Rotated) {
+        return "rotated video, turned upright on the CPU"
+    }
+    if (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
+        return "non-square pixels ($($videoInfo.PixelAspect)), made square on the CPU"
+    }
+    if ($videoInfo.VideoCodec -notin @("h264", "hevc", "mpeg2video", "vp9", "av1")) {
+        return "video is $($videoInfo.VideoCodec), the GPU decodes only H.264, HEVC, MPEG-2, VP9 and AV1"
+    }
+    return ""
+}
+
+# $true if the video must be scaled to the output size: other size, rotated, or non-square pixels
+function Test-MergeNeedsScaling {
+    param (
+        [hashtable]$videoInfo,
+        [hashtable]$format
+    )
+    return ($videoInfo.Width -ne $format.Width -or $videoInfo.Height -ne $format.Height -or $videoInfo.Rotated -or $videoInfo.PixelAspect -notin @("1:1", "0:1", ""))
+}
+
+# Builds the ffmpeg commands of one part. Returns Kind ("Encode" with Command, or "TwoPass" with Pass1Command and Pass2Command).
+#   Video: same filters and encoder options as ReduceVideoQuality.ps1 (Get-VideoFilter, Get-VideoEncoderArgs), always 8-bit:
+#          HDR is tone mapped to SDR (except Lossless, which keeps every pixel as it is).
+#          A video with another size than the output (or rotated, or with non-square pixels) is scaled to fit and gets
+#          black bars. "Original" FPS with different frame rates in the output file: the most common frame rate (-r).
+#          useGpu: all parts of one output file use the same encoder (see Invoke-MergeGroup, "HEVC headers").
+#          tagBt709: the output file has a tone mapped HDR video, which is tagged BT.709 (the colours of HD SDR video);
+#          the other parts get the same tags with setparams (only the tags, the pixels are not changed), so all parts
+#          have the same HEVC headers. SDR video without tags is shown as BT.709 by players anyway.
+#   Audio: 16-bit FLAC, sample rate of the output, stereo, padded with silence (apad) up to the part duration;
+#          a video without audio gets silence (anullsrc), so the following videos stay in sync.
+#          -frame_size 4096: the same FLAC block size in every part. The join decodes all parts with the FLAC header of the
+#          first part, which only allows blocks up to its own size (tested: without it, "blocksize 1237 > 1098" errors).
+#   -t <part duration>: every part is exactly as long as its video (the longer of its video and audio).
+function Get-MergePartCommands {
+    param (
+        [hashtable]$videoInfo,
+        [hashtable]$format,
+        [hashtable]$options,
+        [bool]$useGpu,
+        [bool]$tagBt709,
+        [string]$partFilename,
+        [string]$durationText,
+        [string]$statsFilename,
+        [int]$videoBitrateKbps
+    )
+    $mode = $options.Mode
+    $audioInputArgs = ""
+    $audioArgs = "-an"
+    if ($options.WithAudio) {
+        if ($videoInfo.HasAudio) {
+            $audioFilters = @()
+            if ($mode -eq "SpeedUp") {
+                $audioFilters += Get-AtempoFilter -ratio $options.Ratio
+            }
+            $audioFilters += "aresample=$($format.SampleRate)"
+            $audioFilters += "apad"
+            $audioArgs = "-map 0:a:0 -af `"$($audioFilters -join ',')`" -ac 2 -sample_fmt s16 -frame_size 4096 -c:a flac"
+        } else {
+            $audioInputArgs = "-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=$($format.SampleRate)"
+            $audioArgs = "-map 1:a -sample_fmt s16 -frame_size 4096 -c:a flac"
+        }
+    }
+
+    $hdrMode = ""
+    if ($videoInfo.HdrType -and $mode -ne "Lossless") {
+        $hdrMode = "tonemap"
+    }
+    $speedUpFilter = ""
+    if ($mode -eq "SpeedUp") {
+        $speedUpFilter = "setpts=PTS/$($options.Ratio)"
+    }
+    $fpsArgs = $options.Fps.Args
+    if ($fpsArgs -eq "" -and $format.MixedFrameRates) {
+        $fpsArgs = "-r $($format.FrameRate)"
+    }
+
+    # Scale to the output size, keeping the shape of the picture, with black bars (pad) to fill the rest
+    $width = $format.Width
+    $height = $format.Height
+    $scaleFilter = ""
+    if (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
+        $scaleFilter = "scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        if ($videoInfo.PixelAspect -notin @("1:1", "0:1", "")) {
+            # Non-square pixels: first make them square (shown width = width x pixel aspect)
+            $scaleFilter = "scale=trunc(iw*sar/2)*2:ih,setsar=1,$scaleFilter"
+        }
+    }
+    $tagFilter = ""
+    if ($tagBt709) {
+        $tagFilter = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    }
+
+    $mapArgs = "-map 0:$($videoInfo.VideoStreamIndex)"
+    $endArgs = "-t $durationText -map_metadata -1 -map_chapters -1 -tag:v hvc1 `"$partFilename`""
+    $vfr = ($options.Fps.Args -eq "-fps_mode vfr")
+
+    if ($mode -eq "Lossless") {
+        $filterArgs = ""
+        if ($options.Fps.Filter) {
+            $filterArgs = "-filter:v `"$($options.Fps.Filter)`""
+        }
+        $command = "ffmpeg -y -i `"$($videoInfo.Path)`" $audioInputArgs $mapArgs $filterArgs -vcodec libx265 -x265-params lossless=1 -preset $($options.Preset) $fpsArgs $audioArgs $endArgs"
+        return @{ Kind = "Encode"; Command = $command }
+    }
+
+    $filters = @($scaleFilter, (Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $options.Fps.Filter), $tagFilter) | Where-Object { $_ }
+    $filterArgs = ""
+    if ($filters) {
+        $filterArgs = "-filter:v `"$($filters -join ',')`""
+    }
+
+    if ($mode -eq "TargetSize") {
+        # Same as the 2-pass of ReduceVideoQuality.ps1, with the x265 statistics file of this part (in the parts folder)
+        $pass1Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $mapArgs $filterArgs -c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p $fpsArgs -x265-params pass=1:stats=$statsFilename -an -t $durationText -f null NUL"
+        $pass2Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $audioInputArgs $mapArgs $filterArgs -c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p $fpsArgs -x265-params pass=2:stats=$statsFilename $audioArgs $endArgs"
+        return @{ Kind = "TwoPass"; Pass1Command = $pass1Command; Pass2Command = $pass2Command }
+    }
+
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $options.Crf -preset $options.Preset -vfr $vfr
+    $command = "ffmpeg -y $(Get-InputArgs -useGpu $useGpu -filename $videoInfo.Path) $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $audioArgs $endArgs"
+    return @{ Kind = "Encode"; Command = $command }
+}
+
+# Sets the encoder of an output file (all its parts use the same one) and the commands of its parts.
+# The key of a part (source file, size, date, commands) is saved next to the finished part: a part is used again
+# only if its key is the same, so after a change of options or encoder the part is made again.
+function Set-MergePartCommands {
+    param (
+        [hashtable]$plan,
+        [hashtable]$options,
+        [bool]$useGpu
+    )
+    $plan.UseGpu = $useGpu
+    foreach ($part in $plan.Parts) {
+        $commands = Get-MergePartCommands -videoInfo $part.Info -format $plan.Format -options $options -useGpu $useGpu `
+            -tagBt709 $plan.TagBt709 -partFilename $part.TempPath -durationText $part.DurationText `
+            -statsFilename $part.StatsFilename -videoBitrateKbps $plan.VideoBitrateKbps
+        $part.Commands = $commands
+        $part.Key = "$($part.Info.Path)|$($part.Info.SizeBytes)|$($part.Info.LastWriteTicks)`n$($commands.Command)`n$($commands.Pass1Command)`n$($commands.Pass2Command)"
+    }
+}
+
+# Builds everything a merge needs before ffmpeg runs: for every output file its parts with times and commands.
+#   options: Mode ("Reduce", "SpeedUp", "TargetSize", "Lossless"), Crf, Preset, Fps (@{ Args; Filter }), Ratio,
+#            WithAudio, AacKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
+#            UseGpu ($true if the Intel GPU may be used)
+#   Part duration = video duration / speed-up ratio, rounded down to microseconds; part start = sum of the durations before it.
+#   Rounded down: a frame exactly at the end of a part belongs to the next part. Rounded up, -t would keep it (tested:
+#   4.0 s at 1.5x = 2.6666... s, as 2.666667 the frame at 80/30 s was kept and had the same time as the next part's first frame).
+#   Target size: video bitrate = target MB x 8000 / duration in seconds (kbit/s), minus 128 for the AAC 128k audio
+#                (same math as the 180MB of ReduceVideoQuality.ps1: 180 x 8000 = 1440000), the same for every part
+# Returns a list of output plans; a plan has Error (text) if the output cannot be made, e.g. target size too small
+function Get-MergePlan {
+    param (
+        [string]$libraryFolder,
+        [object[]]$groups,
+        [hashtable]$videoInfos,
+        [hashtable]$options,
+        [string]$outputFolder
+    )
+    $ratio = [decimal]1
+    if ($options.Mode -eq "SpeedUp") {
+        $ratio = [decimal]$options.Ratio
+    }
+    $plans = @()
+    foreach ($group in $groups) {
+        $infos = @($group.Videos | ForEach-Object { $videoInfos[$_] })
+        $format = Get-MergeVideoFormat -videoInfos $infos
+        $partsFolder = Join-Path $outputFolder "$($group.Name).parts"
+        $folderVideoNames = Get-FolderVideoNames -videoFiles $group.Videos
+        $parts = @()
+        $offset = [decimal]0
+        foreach ($info in $infos) {
+            $number = $parts.Count + 1
+            $partName = "part_{0:D4}" -f $number
+            $duration = [math]::Floor($info.Duration / $ratio * 1000000) / 1000000
+            $relativePath = $info.Path.Substring($libraryFolder.TrimEnd("\").Length + 1)
+            $parts += @{
+                Number          = $number
+                Info            = $info
+                Title           = $relativePath.Substring(0, $relativePath.Length - [System.IO.Path]::GetExtension($relativePath).Length).Replace("\", " / ")
+                OffsetSeconds   = $offset
+                DurationSeconds = $duration
+                DurationText    = Format-DecimalSeconds -seconds $duration
+                PartPath        = Join-Path $partsFolder "$partName.mp4"
+                TempPath        = Join-Path $partsFolder "$partName.tmp.mp4"
+                KeyPath         = Join-Path $partsFolder "$partName.key.txt"
+                StatsFilename   = "$partName.log"
+                Subtitles       = Get-SubtitleSources -videoInfo $info -folderVideoNames $folderVideoNames[(Split-Path $info.Path -Parent)]
+            }
+            $offset += $duration
+        }
+
+        $plan = @{
+            Name           = $group.Name
+            Format         = $format
+            PartsFolder    = $partsFolder
+            Parts          = $parts
+            TotalSeconds   = $offset
+            SubtitleLabels = @(Get-MergeSubtitleLabels -parts $parts)
+            VideoBitrateKbps = 0
+            UseGpu         = $false
+            CpuReason      = ""
+            TagBt709       = $false
+            Error          = ""
+        }
+        if ($options.Mode -eq "TargetSize") {
+            $plan.VideoBitrateKbps = [math]::Floor($options.TargetMB * 8000 / $offset)
+            if ($options.WithAudio) {
+                $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - 128
+            }
+            if ($plan.VideoBitrateKbps -le 0) {
+                $minimumMB = [math]::Ceiling(129 * $offset / 8000)
+                $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs 128 kbit/s), at least $minimumMB MB."
+            }
+        }
+
+        # Encoder: the GPU only if every video of this output file can use it (see Invoke-MergeGroup, "HEVC headers")
+        $useGpu = $options.UseGpu -and ($options.Mode -in @("Reduce", "SpeedUp"))
+        if ($useGpu) {
+            $gpuProblems = @($parts | ForEach-Object {
+                $problem = Get-MergeGpuProblem -videoInfo $_.Info -format $format
+                if ($problem) { "$($_.Title): $problem" }
+            })
+            if ($gpuProblems.Count -gt 0) {
+                $useGpu = $false
+                $plan.CpuReason = "encoded on the CPU, because all parts of one file must come from the same encoder and these videos need the CPU: $($gpuProblems -join '; ')"
+            }
+        }
+        $plan.TagBt709 = ($options.Mode -ne "Lossless") -and [bool]($infos | Where-Object { $_.HdrType })
+        Set-MergePartCommands -plan $plan -options $options -useGpu $useGpu
+        $plans += $plan
+    }
+    return ,$plans
+}
+
+# The HEVC headers (parameter sets VPS, SPS, PPS) of the video of an MP4 file, as hex text.
+# They are in the hvcC box of the file, which ffprobe shows as "extradata" (a hex dump, "00000000: 0101 6000 ...").
+# hvcC: 22 bytes of general values, byte 22 = number of arrays; each array: NAL type (low 6 bits), number of NAL units
+# (2 bytes), then each NAL unit: length (2 bytes) and its bytes. Types 32, 33, 34 = VPS, SPS, PPS. Other NAL units
+# in hvcC (SEI messages, e.g. the x265 version text) do not change how the video decodes, they are not compared.
+function Get-HevcParameterSets {
+    param (
+        [string]$filename
+    )
+    $dump = ffprobe -v error -select_streams v:0 -show_entries stream=extradata -show_data -of default "$filename" | Out-String
+    $hex = (([regex]::Matches($dump, "(?m)^[0-9a-f]{8}: ((?:[0-9a-f]{2,4} )+)") | ForEach-Object { $_.Groups[1].Value }) -join "").Replace(" ", "")
+    if ($hex.Length -lt 46) {
+        return ""
+    }
+    $byteAt = { param($index) [Convert]::ToInt32($hex.Substring($index * 2, 2), 16) }
+    $parameterSets = @()
+    $position = 23
+    $arrayCount = & $byteAt 22
+    for ($array = 0; $array -lt $arrayCount; $array++) {
+        $nalType = (& $byteAt $position) -band 0x3F
+        $nalCount = (& $byteAt ($position + 1)) * 256 + (& $byteAt ($position + 2))
+        $position += 3
+        for ($nal = 0; $nal -lt $nalCount; $nal++) {
+            $length = (& $byteAt $position) * 256 + (& $byteAt ($position + 1))
+            if ($nalType -in @(32, 33, 34)) {
+                $parameterSets += $hex.Substring(($position + 2) * 2, $length * 2)
+            }
+            $position += 2 + $length
+        }
+    }
+    return ($parameterSets -join " ")
+}
+
+# The command that joins the parts into the output file
+#   -f concat with the list file: the parts one after the other, each starting exactly at the sum of the durations before it
+#   input 1 = chapters file, inputs 2, 3 ... = merged subtitles (embedded as mov_text, the only text subtitle format of MP4)
+#   -c:v copy (the parts are already HEVC), audio encoded to AAC once
+#   -map_metadata 1: file metadata from the chapters file, which has none (-map_metadata -1 would also drop the chapter titles)
+#   -movie_timescale 1000: the chapter track of the MP4 uses the movie timescale. FFmpeg 9 chooses it from the other tracks,
+#   e.g. 48,000,000 per second, and a chapter longer than 2^31 of these units (here 44 s) does not fit: the chapter track
+#   was left out (tested with 44.1 and 48 kHz audio). 1000 (milliseconds, the old default) fits chapters of up to 24 days.
+function Get-MergeJoinCommand {
+    param (
+        [hashtable]$plan,
+        [hashtable]$options,
+        [string]$listFilename,
+        [string]$chaptersFilename,
+        [object[]]$subtitleFiles,
+        [string]$outputFilename
+    )
+    $inputArgs = "-f concat -safe 0 -i `"$listFilename`" -i `"$chaptersFilename`""
+    $mapArgs = "-map 0:v"
+    $codecArgs = "-c:v copy"
+    if ($options.WithAudio) {
+        $mapArgs += " -map 0:a"
+        if ($options.Mode -eq "TargetSize") {
+            $codecArgs += " -c:a aac -b:a 128k"
+        } else {
+            $codecArgs += " -c:a aac -b:a $($options.AacKbps)k"
+        }
+    }
+    $subtitleArgs = ""
+    for ($i = 0; $i -lt $subtitleFiles.Count; $i++) {
+        $inputArgs += " -i `"$($subtitleFiles[$i].Path)`""
+        $mapArgs += " -map $($i + 2):s"
+        $subtitleArgs += " -metadata:s:s:$i language=$(Get-Mp4LanguageCode -label $subtitleFiles[$i].Label)"
+        if ($subtitleFiles[$i].Label -ne "und") {
+            # The label as track name: "title" (MP4 "name" box) and "handler_name" (shown by many Windows players)
+            $subtitleArgs += " -metadata:s:s:$i title=`"$($subtitleFiles[$i].Label)`" -metadata:s:s:$i handler_name=`"$($subtitleFiles[$i].Label)`""
+        }
+    }
+    if ($subtitleFiles.Count -gt 0) {
+        $subtitleArgs = "-c:s mov_text$subtitleArgs"
+    }
+    return "ffmpeg $inputArgs $mapArgs -map_metadata 1 -map_chapters 1 $codecArgs $subtitleArgs -metadata title=`"$($plan.Name)`" -tag:v hvc1 -movie_timescale 1000 -movflags +faststart `"$outputFilename`""
+}
+
+# Deletes the files the merge made in the parts folder, then the folder if it is empty (other files are never deleted)
+function Remove-MergeParts {
+    param (
+        [string]$partsFolder
+    )
+    if (-not (Test-Path -LiteralPath $partsFolder)) {
+        return
+    }
+    $patterns = @("part_*.mp4", "part_*.key.txt", "part_*.log*", "sub_*.vtt", "subtitles_*.vtt", "parts.txt", "chapters.txt")
+    foreach ($file in (Get-ChildItem -LiteralPath $partsFolder -File)) {
+        if ($patterns | Where-Object { $file.Name -like $_ }) {
+            Remove-Item -LiteralPath $file.FullName -Force
+        }
+    }
+    if (-not (Get-ChildItem -LiteralPath $partsFolder -Force)) {
+        Remove-Item -LiteralPath $partsFolder -Force
+    }
+}
+
+# Sum of the durations of the videos in seconds
+function Get-TotalDuration {
+    param (
+        [object[]]$videoInfos
+    )
+    $totalSeconds = [decimal]0
+    foreach ($info in $videoInfos) {
+        $totalSeconds += $info.Duration
+    }
+    return $totalSeconds
+}
+
+# Lossless size estimate for a merge, with Get-LosslessVideoEstimateMB of ReduceVideoQuality.ps1 (no file is written):
+# the first, middle and last video are test-encoded (each: 3 parts of 5 s, or the whole video if it is 15 s or shorter),
+# their estimated size per second of video is used for the whole duration; plus the AAC audio. Returns the estimate in MB,
+# or -1 if no video could be test-encoded.
+# Videos with $ or ` in the path are not used as samples: Get-LosslessVideoEstimateMB runs ffmpeg with Invoke-Expression,
+# where these characters change the file name.
+function Get-MergeLosslessEstimateMB {
+    param (
+        [object[]]$videoInfos,
+        [hashtable]$options
+    )
+    $usableInfos = @($videoInfos | Where-Object { -not ($_.Path.Contains('$') -or $_.Path.Contains('`')) })
+    if ($usableInfos.Count -eq 0) {
+        return -1
+    }
+    $sampleNumbers = @(0, [math]::Floor(($usableInfos.Count - 1) / 2), ($usableInfos.Count - 1)) | Select-Object -Unique
+    $sampleInfos = @($sampleNumbers | ForEach-Object { $usableInfos[$_] })
+    $filterArgs = ""
+    if ($options.Fps.Filter) {
+        $filterArgs = "-vf `"$($options.Fps.Filter)`""
+    }
+    $sampleMB = 0
+    $sampleSeconds = 0
+    foreach ($info in $sampleInfos) {
+        $seconds = [int][math]::Floor($info.Duration)
+        $sampleMB += Get-LosslessVideoEstimateMB -filename $info.Path -duration $seconds -filterArgs $filterArgs -fpsArgs $options.Fps.Args -preset $options.Preset
+        $sampleSeconds += $seconds
+    }
+    $totalSeconds = Get-TotalDuration -videoInfos $videoInfos
+    if ($sampleMB -le 0 -or $sampleSeconds -le 0) {
+        return -1
+    }
+    $videoMB = $sampleMB / $sampleSeconds * $totalSeconds
+    $audioMB = 0
+    if ($options.WithAudio) {
+        $audioMB = $options.AacKbps * $totalSeconds / 8 / 1000
+    }
+    return ($videoMB + $audioMB)
+}
+
+# "1 video", "2 videos"
+function Format-VideoCount {
+    param (
+        [int]$count
+    )
+    if ($count -eq 1) {
+        return "1 video"
+    }
+    return "$count videos"
+}
+
+# $true if the path is the folder itself or inside it (e.g. an output folder inside the library), not case-sensitive
+function Test-PathInsideFolder {
+    param (
+        [string]$path,
+        [string]$folder
+    )
+    return (($path.TrimEnd("\") + "\").StartsWith($folder.TrimEnd("\") + "\", [System.StringComparison]::OrdinalIgnoreCase))
+}
+
+# Makes one output file from its plan (see Get-MergePlan): parts, subtitles, chapters, join, then deletes the parts.
+# Returns Status ("Done", "Failed", "Cancelled"), Message, OutputFilename, SubtitleFilenames
+function Invoke-MergeGroup {
+    param (
+        [hashtable]$plan,
+        [hashtable]$options
+    )
+    $partsFolder = $plan.PartsFolder
+    [void][System.IO.Directory]::CreateDirectory($partsFolder)
+    $partCount = $plan.Parts.Count
+
+    # 1. Parts
+    $encoderText = "CPU (libx265)"
+    if ($plan.UseGpu) {
+        $encoderText = "GPU (hevc_qsv)"
+    }
+    Write-MergeLog "$($plan.Name).mp4: $(Format-VideoCount -count $partCount), encoder $encoderText"
+    if ($plan.CpuReason) {
+        Write-MergeLog "    $($plan.CpuReason)"
+    }
+    $partIndex = 0
+    while ($partIndex -lt $partCount) {
+        $part = $plan.Parts[$partIndex]
+        if (Test-MergeCancelled) {
+            return @{ Status = "Cancelled"; Message = "Cancelled. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
+        }
+        $stepText = "Part $($part.Number) of $($partCount): $($part.Title)"
+        $keyIsSame = (Test-Path -LiteralPath $part.KeyPath) -and ([System.IO.File]::ReadAllText($part.KeyPath) -eq $part.Key)
+        if ((Test-Path -LiteralPath $part.PartPath) -and $keyIsSame) {
+            Write-MergeLog "$stepText - already made in an earlier run, used again."
+            $partIndex++
+            continue
+        }
+        foreach ($oldFile in @($part.PartPath, $part.KeyPath, $part.TempPath)) {
+            if (Test-Path -LiteralPath $oldFile) {
+                Remove-Item -LiteralPath $oldFile -Force
+            }
+        }
+        Write-MergeLog $stepText
+
+        $commands = $part.Commands
+        if ($commands.Kind -eq "TwoPass") {
+            $exitCode = Invoke-MergeFfmpeg -command $commands.Pass1Command -stepText "$stepText, pass 1 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+            if ($exitCode -eq 0 -and -not (Test-MergeCancelled)) {
+                $exitCode = Invoke-MergeFfmpeg -command $commands.Pass2Command -stepText "$stepText, pass 2 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+            }
+            foreach ($statsFile in (Get-ChildItem -LiteralPath $partsFolder -File -Filter "$($part.StatsFilename)*")) {
+                Remove-Item -LiteralPath $statsFile.FullName -Force
+            }
+        } else {
+            $exitCode = Invoke-MergeFfmpeg -command $commands.Command -stepText "$stepText, $encoderText" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+        }
+
+        # GPU failed: all parts of one file must come from the same encoder, so the whole file is made on the CPU
+        # (parts made on the GPU before have another key now, so they are made again)
+        if ($plan.UseGpu -and -not (Test-MergeCancelled)) {
+            $gpuError = ""
+            if ($exitCode -ne 0) {
+                $gpuError = "GPU encode failed (ffmpeg exit code $exitCode)"
+            } elseif (-not (Test-OutputHasVideo -outputFilename $part.TempPath)) {
+                $gpuError = "GPU encode wrote no video frames"
+            }
+            if ($gpuError) {
+                Write-MergeLog "$gpuError, switching to full software transcode (libx265) for all parts of this file (all parts of one file must come from the same encoder)."
+                if (Test-Path -LiteralPath $part.TempPath) {
+                    Remove-Item -LiteralPath $part.TempPath -Force
+                }
+                Set-MergePartCommands -plan $plan -options $options -useGpu $false
+                $encoderText = "CPU (libx265)"
+                $partIndex = 0
+                continue
+            }
+        }
+
+        if ((Test-MergeCancelled) -or $exitCode -ne 0) {
+            if (Test-Path -LiteralPath $part.TempPath) {
+                Remove-Item -LiteralPath $part.TempPath -Force
+            }
+            if (Test-MergeCancelled) {
+                return @{ Status = "Cancelled"; Message = "Cancelled. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
+            }
+            return @{ Status = "Failed"; Message = "Failed: ffmpeg exit code $exitCode at part $($part.Number) ($($part.Info.Path)), see the log. The finished parts are kept in $partsFolder." }
+        }
+        Rename-Item -LiteralPath $part.TempPath -NewName (Split-Path $part.PartPath -Leaf)
+        Write-MergeTextFile -path $part.KeyPath -text $part.Key
+        $partIndex++
+    }
+
+    # 2. HEVC headers: the join copies the video of the parts, and an MP4 file has one set of HEVC headers (VPS, SPS, PPS),
+    #    the one of the first part. A part with other headers would not decode (tested: GPU and CPU parts mixed in one
+    #    file give a broken picture from the first CPU part on). So all parts must have the headers of the first part.
+    $firstHeaders = Get-HevcParameterSets -filename $plan.Parts[0].PartPath
+    foreach ($part in $plan.Parts) {
+        if ((Get-HevcParameterSets -filename $part.PartPath) -ne $firstHeaders) {
+            return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other HEVC headers than part 1, joining them would give a broken video. This can happen with parts from an earlier run with another FFmpeg or GPU driver version: delete the folder $partsFolder and run the merge again." }
+        }
+    }
+
+    # 3. Subtitles: each label becomes one merged WebVTT file; other formats are converted to WebVTT first (ffmpeg)
+    $subtitleFiles = @()
+    if ($options.SubtitleMode -ne "none") {
+        $ratio = [decimal]1
+        if ($options.Mode -eq "SpeedUp") {
+            $ratio = [decimal]$options.Ratio
+        }
+        $labelNumber = 0
+        foreach ($label in $plan.SubtitleLabels) {
+            $labelNumber++
+            $partSubtitles = @()
+            foreach ($part in $plan.Parts) {
+                $vttPath = ""
+                $source = $part.Subtitles[$label]
+                if ($source -and $source.Kind -eq "vtt") {
+                    $vttPath = $source.Path
+                } elseif ($source) {
+                    $vttPath = Join-Path $partsFolder ("sub_{0:D4}_{1}.vtt" -f $part.Number, $labelNumber)
+                    $charsetArgs = ""
+                    if ($source.Kind -ne "track" -and -not (Test-Utf8File -path $source.Path)) {
+                        $charsetArgs = "-sub_charenc $([System.Text.Encoding]::Default.WebName)"
+                    }
+                    $trackArgs = ""
+                    if ($source.Kind -eq "track") {
+                        $trackArgs = "-map 0:s:$($source.TrackNumber)"
+                    }
+                    $exitCode = Invoke-MergeFfmpeg -command "ffmpeg -y $charsetArgs -i `"$($source.Path)`" $trackArgs -c:s webvtt -f webvtt `"$vttPath`"" -stepText "Subtitles: converting to WebVTT" -totalSeconds 0 -workingDirectory $partsFolder
+                    if ($exitCode -ne 0) {
+                        Write-MergeLog "Subtitle could not be converted (ffmpeg exit code $exitCode), part $($part.Number) has no '$label' subtitles: $($source.Path)"
+                        $vttPath = ""
+                    }
+                }
+                $partSubtitles += @{ VttPath = $vttPath; OffsetSeconds = $part.OffsetSeconds; DurationSeconds = $part.DurationSeconds }
+            }
+            $mergedPath = Join-Path $partsFolder "subtitles_$labelNumber.vtt"
+            $cueCount = Write-MergedSubtitles -partSubtitles $partSubtitles -ratio $ratio -path $mergedPath
+            Write-MergeLog "Subtitles '$label': $cueCount cues."
+            $subtitleFiles += @{ Label = $label; Path = $mergedPath }
+        }
+    }
+
+    # 4. Chapters, list of parts, join
+    $chaptersFilename = Join-Path $partsFolder "chapters.txt"
+    Write-MergeChapters -parts $plan.Parts -path $chaptersFilename
+    $listFilename = Join-Path $partsFolder "parts.txt"
+    $listText = ($plan.Parts | ForEach-Object { "file '$(Split-Path $_.PartPath -Leaf)'`nduration $($_.DurationText)`n" }) -join ""
+    Write-MergeTextFile -path $listFilename -text $listText
+
+    $subtitleEndings = @()
+    if ($options.SubtitleMode -in @("separate", "both")) {
+        $subtitleEndings = @($subtitleFiles | ForEach-Object { Get-SubtitleFileEnding -label $_.Label })
+    }
+    $outputBase = Get-FreeMergeOutputBase -outputFolder (Split-Path $partsFolder -Parent) -name $plan.Name -subtitleFileEndings $subtitleEndings
+    $outputFilename = "$outputBase.mp4"
+    $embeddedSubtitles = @()
+    if ($options.SubtitleMode -in @("embed", "both")) {
+        $embeddedSubtitles = $subtitleFiles
+    }
+    $joinCommand = Get-MergeJoinCommand -plan $plan -options $options -listFilename $listFilename -chaptersFilename $chaptersFilename -subtitleFiles $embeddedSubtitles -outputFilename $outputFilename
+    $exitCode = Invoke-MergeFfmpeg -command $joinCommand -stepText "Joining $partCount parts" -totalSeconds $plan.TotalSeconds -workingDirectory $partsFolder
+    if ((Test-MergeCancelled) -or $exitCode -ne 0) {
+        if (Test-Path -LiteralPath $outputFilename) {
+            Remove-Item -LiteralPath $outputFilename -Force
+        }
+        if (Test-MergeCancelled) {
+            return @{ Status = "Cancelled"; Message = "Cancelled while joining. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
+        }
+        return @{ Status = "Failed"; Message = "Failed: joining the parts, ffmpeg exit code $exitCode, see the log. The parts are kept in $partsFolder." }
+    }
+
+    # 5. Separate subtitle files next to the output, then delete the parts
+    $subtitleFilenames = @()
+    if ($options.SubtitleMode -in @("separate", "both")) {
+        foreach ($subtitleFile in $subtitleFiles) {
+            $subtitleFilename = $outputBase + (Get-SubtitleFileEnding -label $subtitleFile.Label)
+            Copy-Item -LiteralPath $subtitleFile.Path -Destination $subtitleFilename
+            $subtitleFilenames += $subtitleFilename
+        }
+    }
+    Remove-MergeParts -partsFolder $partsFolder
+    return @{ Status = "Done"; Message = "Done: $outputFilename"; OutputFilename = $outputFilename; SubtitleFilenames = $subtitleFilenames }
 }
 #endregion
 
@@ -921,12 +2162,149 @@ function Invoke-FfmpegUpdateJob {
     $sync.Result = @{ Status = "Done"; Message = "FFmpeg version is now $versionText." ; VersionText = $versionText }
 }
 
+# --- Merge Library ---
+
+# The merge functions (Invoke-MergeGroup ...) report through these three; Merger.ps1 has its own for the text mode
+function Write-MergeLog {
+    param (
+        [string]$text
+    )
+    Write-JobLog $text
+}
+
+function Test-MergeCancelled {
+    return [bool]$sync.CancelRequested
+}
+
+# Runs one ffmpeg command of the merge (log, progress bar, Cancel); MergeFileText is e.g. "File 2 of 5: " or ""
+function Invoke-MergeFfmpeg {
+    param (
+        [string]$command,
+        [string]$stepText,
+        [double]$totalSeconds,
+        [string]$workingDirectory
+    )
+    return (Invoke-FfmpegProcess -command $command -stepText "$($sync.MergeFileText)$stepText" -totalSeconds $totalSeconds -workingDirectory $workingDirectory)
+}
+
+# The background work when a library is selected: finds the videos in human order, reads their details (one ffprobe
+# per video, the progress bar counts the videos) and counts the subtitles per label
+function Invoke-MergeScanJob {
+    param (
+        [hashtable]$request
+    )
+    try {
+        $sync.StepText = "Finding the videos..."
+        $videoFiles = @(Get-LibraryVideoFiles -folder $request.LibraryFolder)
+        $videoInfos = @{}
+        $unreadable = @()
+        $sync.TotalSeconds = $videoFiles.Count
+        for ($i = 0; $i -lt $videoFiles.Count; $i++) {
+            if ($sync.CancelRequested) {
+                $sync.Result = @{ Status = "Cancelled"; Message = "Cancelled. Select the library again to read it." }
+                return
+            }
+            $sync.StepText = "Reading video details: $($i + 1) of $($videoFiles.Count)"
+            $info = Get-MergeVideoInfo -filename $videoFiles[$i]
+            if ($info) {
+                $videoInfos[$videoFiles[$i]] = $info
+            } else {
+                $unreadable += $videoFiles[$i]
+            }
+            $sync.DoneSeconds = $i + 1
+        }
+        $sync.StepText = "Finding the subtitles..."
+        $folderVideoNames = Get-FolderVideoNames -videoFiles $videoFiles
+        $labelCounts = [ordered]@{}
+        foreach ($info in @($videoFiles | Where-Object { $videoInfos.Contains($_) } | ForEach-Object { $videoInfos[$_] })) {
+            foreach ($label in (Get-SubtitleSources -videoInfo $info -folderVideoNames $folderVideoNames[(Split-Path $info.Path -Parent)]).Keys) {
+                $labelCounts[$label] = $labelCounts[$label] + 1
+            }
+        }
+        $sync.Result = @{
+            Status        = "Done"
+            LibraryFolder = $request.LibraryFolder
+            VideoFiles    = $videoFiles
+            VideoInfos    = $videoInfos
+            Unreadable    = $unreadable
+            LabelCounts   = $labelCounts
+        }
+    } catch {
+        Write-JobLog "Error: $($_.Exception.Message)"
+        $sync.Result = @{ Status = "Failed"; Message = "Failed: $($_.Exception.Message)" }
+    }
+}
+
+# The background work before a lossless merge: estimates the output size (Get-MergeLosslessEstimateMB)
+function Invoke-MergeLosslessEstimateJob {
+    param (
+        [hashtable]$request
+    )
+    try {
+        $sync.StepText = "Lossless: estimating the output size with short test encodes (no file is written)..."
+        $estimateMB = Get-MergeLosslessEstimateMB -videoInfos $request.VideoInfos -options $request.Options
+        $sync.Result = @{ Status = "Done"; EstimateMB = $estimateMB }
+    } catch {
+        Write-JobLog "Error: $($_.Exception.Message)"
+        $sync.Result = @{ Status = "Failed"; Message = "Failed: $($_.Exception.Message)" }
+    }
+}
+
+# The background work for Start in the Merge Library tab: makes the output files one after the other (Invoke-MergeGroup)
+function Invoke-MergeJob {
+    param (
+        [hashtable]$request
+    )
+    try {
+        $plans = $request.Plans
+        $outputFilenames = @()
+        for ($i = 0; $i -lt $plans.Count; $i++) {
+            $sync.MergeFileText = ""
+            if ($plans.Count -gt 1) {
+                $sync.MergeFileText = "File $($i + 1) of $($plans.Count): "
+            }
+            $result = Invoke-MergeGroup -plan $plans[$i] -options $request.Options
+            Write-JobLog $result.Message
+            if ($result.Status -ne "Done") {
+                $sync.Result = $result
+                return
+            }
+            foreach ($subtitleFilename in $result.SubtitleFilenames) {
+                Write-JobLog "Subtitles: $subtitleFilename"
+            }
+            $outputFilenames += $result.OutputFilename
+        }
+        $totalBytes = 0
+        foreach ($outputFilename in $outputFilenames) {
+            $totalBytes += (Get-Item -LiteralPath $outputFilename).Length
+        }
+        if ($outputFilenames.Count -eq 1) {
+            $message = "Done: {0} ({1:N1} MB)" -f (Split-Path $outputFilenames[0] -Leaf), ($totalBytes / 1MB)
+        } else {
+            $message = "Done: {0} files ({1:N1} MB)" -f $outputFilenames.Count, ($totalBytes / 1MB)
+        }
+        Write-JobLog "DONE"
+        $sync.Result = @{ Status = "Done"; Message = $message; OutputFilename = $outputFilenames[$outputFilenames.Count - 1] }
+    } catch {
+        Write-JobLog "Error: $($_.Exception.Message)"
+        $sync.Result = @{ Status = "Failed"; Message = "Failed: $($_.Exception.Message)" }
+    }
+}
+
 # Functions the background work needs (they are copied into its runspace)
 $JOB_FUNCTIONS = @(
     "Get-VideoDuration", "Get-FfmpegVersionText", "ConvertTo-FullVersion", "Test-OutputHasVideo",
     "Get-LosslessVideoEstimateMB", "Get-AudioEstimateMB", "Get-AudioBitrateKbps",
     "Write-JobLog", "Invoke-FfmpegProcess", "Remove-ScriptOutputFile", "Invoke-EncodeWithFallbackJob",
-    "Invoke-TwoPassJob", "Invoke-TranscodeJob", "Invoke-LosslessEstimateJob", "Invoke-FfmpegUpdateJob"
+    "Invoke-TwoPassJob", "Invoke-TranscodeJob", "Invoke-LosslessEstimateJob", "Invoke-FfmpegUpdateJob",
+    # Merge Library
+    "Write-MergeLog", "Test-MergeCancelled", "Invoke-MergeFfmpeg", "Invoke-MergeScanJob", "Invoke-MergeLosslessEstimateJob",
+    "Invoke-MergeJob", "Get-HumanSortKey", "Get-LibraryVideoFiles", "Get-MergeVideoInfo", "Get-FolderVideoNames",
+    "Get-SubtitleSources", "Get-TotalDuration", "Get-MergeLosslessEstimateMB", "Invoke-MergeGroup", "Set-MergePartCommands",
+    "Get-MergePartCommands", "Test-MergeNeedsScaling", "Get-VideoFilter", "Get-VideoEncoderArgs", "Get-CpuPixelFormat",
+    "Get-InputArgs", "Get-AtempoFilter", "Get-HevcParameterSets", "Test-Utf8File", "Write-MergedSubtitles", "Read-VttFile",
+    "ConvertTo-VttMilliseconds", "Format-VttTime", "Write-MergeTextFile", "Write-MergeChapters", "Get-MergeJoinCommand",
+    "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Remove-MergeParts", "Format-VideoCount"
 )
 
 # Starts background work: runs $jobFunction -request $request in a new runspace
@@ -950,6 +2328,7 @@ function Start-BackgroundJob {
     $sync.Result = $null
     $sync.CancelRequested = $false
     $sync.StepText = ""
+    $sync.MergeFileText = ""
     $sync.DoneSeconds = 0
     $sync.TotalSeconds = 0
     $sync.Speed = ""
@@ -1119,6 +2498,21 @@ function Save-AppSettings {
             RatioIndex        = $ui.RatioCombo.SelectedIndex
             VfrTypeIndex      = $ui.VfrTypeCombo.SelectedIndex
             OutputFolder      = $app.CustomOutputFolder
+            Merge             = @{
+                ModeIndex         = $ui.MergeModeCombo.SelectedIndex
+                OutputIndex       = $app.MergeOutputIndex
+                SubtitleIndex     = $ui.MergeSubtitleCombo.SelectedIndex
+                RatioIndex        = $ui.MergeRatioCombo.SelectedIndex
+                QualityIndex      = $ui.MergeQualityCombo.SelectedIndex
+                TargetMB          = $ui.MergeTargetBox.Text
+                PresetIndex       = $ui.MergePresetCombo.SelectedIndex
+                FpsIndex          = $app.MergeFpsIndex
+                LosslessFpsIndex  = $app.MergeLosslessFpsIndex
+                VfrTypeIndex      = $ui.MergeVfrTypeCombo.SelectedIndex
+                AudioIncludeIndex = $app.MergeAudioIncludeIndex
+                AudioCodecIndex   = $app.MergeAudioCodecIndex
+                OutputFolder      = $app.MergeOutputFolder
+            }
         }
     }
     try {
@@ -1297,7 +2691,17 @@ function Update-OptionsUi {
     }
     $app.Updating = $true
     try {
-        Update-OptionFields
+        # Mode tabs, and the panel of the tab (one input video, or the Merge Library tab)
+        foreach ($modeName in $MODES.Keys) {
+            $app.Ui[$MODES[$modeName].Tab].IsChecked = ($modeName -eq $app.Mode)
+        }
+        Set-Visible $app.Ui.SingleVideoPanel ($app.Mode -ne "Merge")
+        Set-Visible $app.Ui.MergePanel ($app.Mode -eq "Merge")
+        if ($app.Mode -eq "Merge") {
+            Update-MergeOptionFields
+        } else {
+            Update-OptionFields
+        }
     } finally {
         $app.Updating = $false
     }
@@ -1309,10 +2713,6 @@ function Update-OptionFields {
     $mode = $app.Mode
     $isSpeedUp = ($mode -eq "SpeedUp" -or $mode -eq "AllInOne")
 
-    # Mode tabs
-    foreach ($modeName in $MODES.Keys) {
-        $ui[$MODES[$modeName].Tab].IsChecked = ($modeName -eq $mode)
-    }
     $ui.ModeDescriptionText.Text = $MODES[$mode].Description
 
     # Video quality: 5 choices in Reduce quality, 3 in speed-up, none in WhatsApp
@@ -1405,6 +2805,10 @@ function Update-OptionFields {
 
 # Output folder and file name preview
 function Update-OutputUi {
+    if ($app.Mode -eq "Merge") {
+        Update-MergeOutputUi
+        return
+    }
     $ui = $app.Ui
     $folder = Get-OutputFolder
     if ($folder) {
@@ -1738,7 +3142,9 @@ function Set-RunningUi {
         [bool]$running
     )
     $ui = $app.Ui
-    foreach ($name in @("ModeReduceTab", "ModeWhatsAppTab", "ModeSpeedUpTab", "ModeAllInOneTab", "InputPathBox", "BrowseButton", "ChangeOutputButton", "UseInputFolderButton", "OptionsPanel", "UpdateFfmpegMenuItem")) {
+    $names = @("ModeReduceTab", "ModeWhatsAppTab", "ModeSpeedUpTab", "ModeAllInOneTab", "InputPathBox", "BrowseButton", "ChangeOutputButton", "UseInputFolderButton", "OptionsPanel", "UpdateFfmpegMenuItem",
+               "ModeMergeTab", "MergeLibraryBox", "MergeBrowseButton", "MergeChangeOutputButton", "MergeDefaultOutputButton", "MergeOptionsPanel")
+    foreach ($name in $names) {
         $ui[$name].IsEnabled = -not $running
     }
     $ui.StartButton.IsEnabled = -not $running
@@ -1831,6 +3237,490 @@ function Stop-Transcode {
     $app.Ui.StatusText.Text = "Cancelling..."
     $app.Ui.CancelButton.IsEnabled = $false
     Stop-FfmpegProcesses
+}
+#endregion
+
+
+#region ===== Window: Merge Library tab (same questions and rules as Merger.ps1) =====
+
+# Status line when nothing runs: what to do next in the selected tab
+function Get-IdleStatusText {
+    if ($app.Mode -eq "Merge") {
+        if ($app.Merge) {
+            return "Ready. Check the options and click Start."
+        }
+        return "Select a library folder to start."
+    }
+    if ($app.InputFilename) {
+        return "Ready. Check the options and click Start."
+    }
+    return "Select a video to start."
+}
+
+# A remembered list index, or the default if it was not saved
+function Get-SavedIndex {
+    param (
+        $value,
+        [int]$default
+    )
+    if ($null -eq $value) {
+        return $default
+    }
+    return [int]$value
+}
+
+# The selected merge mode: "Reduce", "SpeedUp", "TargetSize" or "Lossless"
+function Get-SelectedMergeMode {
+    return $MERGE_MODE_CHOICES[[math]::Max($app.Ui.MergeModeCombo.SelectedIndex, 0)].Mode
+}
+
+# $true if "One file per top-level folder" is selected (only offered if the library has more than one)
+function Test-MergePerFolderSelected {
+    return ([bool]$app.Merge -and $app.Merge.FolderGroupCount -gt 1 -and $app.Ui.MergeOutputCombo.SelectedIndex -eq 1)
+}
+
+# The output files of the selected output choice: list of @{ Name; Videos } (Get-MergeGroups)
+function Get-SelectedMergeGroups {
+    return (Get-MergeGroups -libraryFolder $app.Merge.LibraryFolder -videoFiles $app.Merge.VideoFiles -perFolder (Test-MergePerFolderSelected))
+}
+
+# Output folder: the folder chosen with "Change...", otherwise the folder that contains the library ("" for a whole drive)
+function Get-MergeOutputFolder {
+    if ($app.MergeOutputFolder) {
+        return $app.MergeOutputFolder
+    }
+    if ($app.Merge) {
+        return (Split-Path $app.Merge.LibraryFolder -Parent)
+    }
+    return ""
+}
+
+# Which encoder the merge uses, as text for the window. Get-MergePlan decides it for each output file:
+# the GPU only if every video of the file can use it (all parts of one file must come from the same encoder)
+function Get-MergeEncoderText {
+    param (
+        [string]$mode
+    )
+    $cpuText = "CPU (libx265)"
+    if ($mode -eq "TargetSize") {
+        return "$($cpuText): 2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly)."
+    }
+    if ($mode -eq "Lossless") {
+        return "$($cpuText): Lossless runs on the CPU only (hevc_qsv has no lossless mode)."
+    }
+    if ($app.Settings.EncoderMode -eq "Cpu") {
+        return "$($cpuText): 'CPU only' is selected in settings."
+    }
+    if (-not $app.Gpu.Usable) {
+        return "$($cpuText): no usable Intel GPU (hevc_qsv test encode did not work)."
+    }
+    $text = "GPU: $($app.Gpu.Name) (hevc_qsv, full QSV transcode), with fallback to $cpuText."
+    if ($app.Merge) {
+        $cpuFiles = @()
+        foreach ($group in (Get-SelectedMergeGroups)) {
+            $infos = @($group.Videos | ForEach-Object { $app.Merge.VideoInfos[$_] })
+            $format = Get-MergeVideoFormat -videoInfos $infos
+            if ($infos | Where-Object { Get-MergeGpuProblem -videoInfo $_ -format $format }) {
+                $cpuFiles += "$($group.Name).mp4"
+            }
+        }
+        if ($cpuFiles.Count -gt 0) {
+            $text += " On the CPU: $($cpuFiles -join ', ') (a video has another size, is rotated, has non-square pixels or has a codec the GPU does not decode, and all parts of one file must come from the same encoder; the Log shows which)."
+        }
+    }
+    return $text
+}
+
+# Shows the fields of the selected merge mode and fills the lists that depend on it (same rules as Start-Merger)
+function Update-MergeOptionFields {
+    $ui = $app.Ui
+    $merge = $app.Merge
+    $mode = Get-SelectedMergeMode
+    $lossless = ($mode -eq "Lossless")
+
+    Set-Visible $ui.MergeOutputField ([bool]$merge -and $merge.FolderGroupCount -gt 1)
+    Set-Visible $ui.MergeSubtitleField ([bool]$merge -and $merge.LabelCounts.Count -gt 0)
+    Set-Visible $ui.MergeRatioField ($mode -eq "SpeedUp")
+    Set-Visible $ui.MergeQualityField ($mode -in @("Reduce", "SpeedUp"))
+    Set-Visible $ui.MergeTargetField ($mode -eq "TargetSize")
+
+    # Preset: the "Slow" time depends on the encoder (measured: CPU +70-120%, GPU +30-50%)
+    $encoderText = Get-MergeEncoderText -mode $mode
+    $slowText = "Slow (about 70-120% more time)"
+    if ($encoderText.StartsWith("GPU")) {
+        $slowText = "Slow (about 30-50% more time)"
+    }
+    Set-ComboItems -combo $ui.MergePresetCombo -texts @("Medium (default, recommended)", $slowText) -selectedIndex $ui.MergePresetCombo.SelectedIndex
+
+    # FPS: Lossless has its own list (frames are only dropped, never duplicated)
+    if ($lossless) {
+        $ui.MergeFpsLabel.Text = "FPS (lossless: frames are only dropped, never duplicated)"
+        Set-ComboItems -combo $ui.MergeFpsCombo -texts ($LOSSLESS_FPS_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.MergeLosslessFpsIndex
+    } else {
+        $ui.MergeFpsLabel.Text = "FPS"
+        Set-ComboItems -combo $ui.MergeFpsCombo -texts ($FPS_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.MergeFpsIndex
+    }
+    $showVfrType = (-not $lossless) -and $FPS_CHOICES[$ui.MergeFpsCombo.SelectedIndex].Vfr
+    Set-Visible $ui.MergeVfrTypeField $showVfrType
+
+    # Audio
+    $anyAudio = (-not $merge) -or [bool]($merge.AllInfos | Where-Object { $_.HasAudio })
+    $ratio = (Get-SpeedUpRatioList)[$ui.MergeRatioCombo.SelectedIndex]
+    $noAudioBySpeedUp = ($mode -eq "SpeedUp") -and (Test-SpeedUpWithoutAudio -ratio $ratio)
+    if (-not $anyAudio) {
+        Set-ComboItems -combo $ui.MergeAudioIncludeCombo -texts @("Without audio (no video has an audio track)") -selectedIndex 0
+        $ui.MergeAudioIncludeCombo.IsEnabled = $false
+    } elseif ($noAudioBySpeedUp) {
+        Set-ComboItems -combo $ui.MergeAudioIncludeCombo -texts @("Without audio (speed up 7x and more is without audio)") -selectedIndex 0
+        $ui.MergeAudioIncludeCombo.IsEnabled = $false
+    } else {
+        Set-ComboItems -combo $ui.MergeAudioIncludeCombo -texts $AUDIO_INCLUDE_CHOICES -selectedIndex $app.MergeAudioIncludeIndex
+        $ui.MergeAudioIncludeCombo.IsEnabled = $true
+    }
+    $withAudio = $anyAudio -and (-not $noAudioBySpeedUp) -and $ui.MergeAudioIncludeCombo.SelectedIndex -eq 0
+    $highestText = ""
+    if ($merge) {
+        $highestText = ": $($merge.HighestAacKbps)k"
+    }
+    Set-ComboItems -combo $ui.MergeAudioCodecCombo -texts @("AAC, highest original bitrate of the videos up to 320k (recommended)$highestText", "AAC 128k") -selectedIndex $app.MergeAudioCodecIndex
+    Set-Visible $ui.MergeAudioCodecField ($withAudio -and $mode -ne "TargetSize")
+
+    # Notes under the options
+    $notes = @()
+    if ($showVfrType) {
+        $notes += $VFR_TYPE_CHOICES[$ui.MergeVfrTypeCombo.SelectedIndex].Note
+    }
+    if ($mode -eq "TargetSize") {
+        $notes += "2-pass: each output file gets the chosen size; the video bitrate is the size in MB x 8000 / duration in seconds (kbit/s)."
+        if ($withAudio) {
+            $notes += "Audio is AAC 128k (the target size math subtracts 128 kbit/s)."
+        }
+    }
+    if ($lossless) {
+        $notes += "Lossless: the video is lossless (every frame bit-identical to the decoded source), the audio is AAC. Lossless output is often larger than the input; the size is estimated before encoding."
+    }
+    if ($merge) {
+        $subtitleMode = $MERGE_SUBTITLE_CHOICES[$ui.MergeSubtitleCombo.SelectedIndex].Mode
+        if ($merge.LabelCounts.Count -gt 0 -and $subtitleMode -in @("embed", "both")) {
+            $notes += "Embedded subtitles (mov_text): text and times are kept; cue positions like 'line:15%' and voice tags like <v Name> are lost. The separate .vtt file keeps them."
+        }
+        if ($lossless) {
+            $losslessProblem = ""
+            foreach ($group in (Get-SelectedMergeGroups)) {
+                $groupInfos = @($group.Videos | ForEach-Object { $merge.VideoInfos[$_] })
+                $problem = Test-MergeLosslessPossible -videoInfos $groupInfos -keepEveryFrame ($LOSSLESS_FPS_CHOICES[$ui.MergeFpsCombo.SelectedIndex].Filter -eq "")
+                if ($problem -and -not $losslessProblem) {
+                    $losslessProblem = $problem
+                }
+            }
+            if ($losslessProblem) {
+                $notes += "Lossless is not possible: $losslessProblem. Please choose another mode."
+            }
+        }
+        if ($merge.AllInfos | Where-Object { $_.HdrType }) {
+            if ($lossless) {
+                $notes += "HDR videos found: Lossless keeps them as they are (HDR, not 8-bit)."
+            } else {
+                $notes += "HDR videos found: they are converted to SDR with tone mapping, the output is 8-bit."
+            }
+        }
+        $format = Get-MergeVideoFormat -videoInfos $merge.AllInfos
+        $otherSizes = @($merge.AllInfos | Where-Object { Test-MergeNeedsScaling -videoInfo $_ -format $format })
+        if ($otherSizes.Count -gt 0 -and -not $lossless) {
+            $notes += "Other size than $($format.Width)x$($format.Height), or rotated: $($otherSizes.Count) of $(Format-VideoCount -count $merge.AllInfos.Count), scaled to fit with black bars (on the CPU)."
+        }
+        if ($format.MixedFrameRates -and -not $lossless -and $FPS_CHOICES[$ui.MergeFpsCombo.SelectedIndex].Args -eq "") {
+            $notes += "The videos have different frame rates: FPS 'Original' uses the most common one of each output file."
+        }
+    }
+    $notes += "Parts are made in '<output name>.parts' in the output folder and deleted at the end. Cancel keeps the finished parts: Start the same merge again to continue."
+    $ui.MergeNoteText.Text = ($notes -join "`n")
+
+    $ui.MergeEncoderText.Text = $encoderText
+}
+
+# Output folder and file names preview of the Merge Library tab
+function Update-MergeOutputUi {
+    $ui = $app.Ui
+    $folder = Get-MergeOutputFolder
+    if ($folder) {
+        $ui.MergeOutputFolderRun.Text = $folder
+    } elseif ($app.Merge) {
+        $ui.MergeOutputFolderRun.Text = "(the library is a whole drive: click Change... to select an output folder)"
+    } else {
+        $ui.MergeOutputFolderRun.Text = "(the folder that contains the library)"
+    }
+    $ui.MergeOutputFilesRun.Text = "-"
+    if ($app.Merge -and $folder) {
+        $names = @(Get-SelectedMergeGroups | ForEach-Object { (Split-Path (Get-FreeMergeOutputBase -outputFolder $folder -name $_.Name -subtitleFileEndings @()) -Leaf) + ".mp4" })
+        if ($names.Count -le 3) {
+            $ui.MergeOutputFilesRun.Text = $names -join ", "
+        } else {
+            $ui.MergeOutputFilesRun.Text = "$($names[0..2] -join ', ') ... ($($names.Count) files)"
+        }
+    }
+    Set-Visible $ui.MergeDefaultOutputButton ([bool]$app.MergeOutputFolder)
+    $ui.StartButton.IsEnabled = ([bool]$app.Merge -and -not $app.Job)
+}
+
+# Selects the library folder (from the text box, Browse or drag and drop) and reads it in the background
+function Set-MergeLibrary {
+    param (
+        [string]$path
+    )
+    if ($app.Job) {
+        return
+    }
+    $ui = $app.Ui
+    $path = $path.Trim().Trim('"')
+    $app.Merge = $null
+    $app.MergeLibraryText = $path
+    $ui.MergeListBox.Clear()
+    Set-Visible $ui.MergeListBox $false
+    if (-not $path) {
+        $ui.MergeInfoText.Text = "No library selected."
+        Update-OptionsUi
+        return
+    }
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+        $ui.MergeInfoText.Text = "Folder not found: $path"
+        $ui.StatusText.Text = "Folder not found. Please check the path."
+        Update-OptionsUi
+        return
+    }
+    $path = (Resolve-Path -LiteralPath $path).ProviderPath
+    $app.MergeLibraryText = $path
+    $ui.MergeLibraryBox.Text = $path
+    $ui.MergeInfoText.Text = "Reading the library..."
+    Update-OptionsUi
+    Set-RunningUi -running $true
+    Start-BackgroundJob -jobFunction "Invoke-MergeScanJob" -request @{ LibraryFolder = $path } -onFinished {
+        param($result)
+        Complete-MergeScan -result $result
+    }
+}
+
+# When the library is read: shows the videos in merge order and the subtitles, fills the output list
+function Complete-MergeScan {
+    param (
+        [hashtable]$result
+    )
+    $ui = $app.Ui
+    Set-RunningUi -running $false
+    $ui.ProgressBar.Value = 0
+    $ui.ProgressDetailText.Text = " "
+    $ui.StatusText.Text = Get-IdleStatusText
+    if ($result.Status -ne "Done") {
+        $ui.MergeInfoText.Text = $result.Message
+        $ui.StatusText.Text = $result.Message
+        Update-OptionsUi
+        return
+    }
+    if ($result.VideoFiles.Count -eq 0) {
+        $ui.MergeInfoText.Text = "No video files found in this folder or its subfolders."
+        $ui.StatusText.Text = "Please select another folder."
+        Update-OptionsUi
+        return
+    }
+    if ($result.Unreadable.Count -gt 0) {
+        $ui.MergeInfoText.Text = "These files have no video or no duration that ffprobe can read, so the library cannot be merged:`n" + ($result.Unreadable -join "`n")
+        $ui.StatusText.Text = "Please remove or fix these files, then select the library again."
+        Update-OptionsUi
+        return
+    }
+
+    $libraryFolder = $result.LibraryFolder
+    $allInfos = @($result.VideoFiles | ForEach-Object { $result.VideoInfos[$_] })
+    # (Get-MergeGroups returns its list as one object, so it is assigned first, not wrapped in @())
+    $folderGroups = Get-MergeGroups -libraryFolder $libraryFolder -videoFiles $result.VideoFiles -perFolder $true
+    $app.Merge = @{
+        LibraryFolder    = $libraryFolder
+        VideoFiles       = $result.VideoFiles
+        VideoInfos       = $result.VideoInfos
+        AllInfos         = $allInfos
+        LabelCounts      = $result.LabelCounts
+        FolderGroupCount = $folderGroups.Count
+        HighestAacKbps   = Get-MergeAacBitrateKbps -videoInfos $allInfos
+    }
+
+    $lines = @()
+    for ($i = 0; $i -lt $allInfos.Count; $i++) {
+        $relativePath = $allInfos[$i].Path.Substring($libraryFolder.TrimEnd("\").Length + 1)
+        $lines += "{0,4}. {1}  ({2})" -f ($i + 1), $relativePath, [TimeSpan]::FromSeconds([math]::Round([double]$allInfos[$i].Duration)).ToString("g")
+    }
+    $ui.MergeListBox.Text = $lines -join "`r`n"
+    Set-Visible $ui.MergeListBox $true
+
+    $totalText = [TimeSpan]::FromSeconds([math]::Round([double](Get-TotalDuration -videoInfos $allInfos))).ToString("g")
+    $info = "$(Format-VideoCount -count $allInfos.Count), $totalText in total, in this order (human order, folders and files sorted together by name)."
+    if ($result.LabelCounts.Count -gt 0) {
+        $labelTexts = $result.LabelCounts.Keys | ForEach-Object { "'$_' in $($result.LabelCounts[$_]) of $($allInfos.Count) videos" }
+        $info += "`nSubtitles found: $($labelTexts -join ', ')"
+    } else {
+        $info += "`nNo subtitles found (.vtt, .srt, .ass, .ssa next to the videos, or text subtitle tracks in the videos)."
+    }
+    $ui.MergeInfoText.Text = $info
+    if ($app.Merge.FolderGroupCount -gt 1) {
+        Set-ComboItems -combo $ui.MergeOutputCombo -texts @("One file for the whole library", "One file per top-level folder ($($app.Merge.FolderGroupCount) files)") -selectedIndex $app.MergeOutputIndex
+    }
+    $ui.StatusText.Text = Get-IdleStatusText
+    Update-OptionsUi
+}
+
+# The merge options from the window, in the form Get-MergePlan and Invoke-MergeGroup take (same as Start-Merger builds them)
+# Returns Error (text) if an entry is not valid
+function Get-MergeSelectedOptions {
+    $ui = $app.Ui
+    $merge = $app.Merge
+    $mode = Get-SelectedMergeMode
+    $options = @{ Mode = $mode; Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AacKbps = 128; TargetMB = 0; UseGpu = $false; SubtitleMode = "none"; Error = "" }
+
+    if ($mode -in @("Reduce", "SpeedUp")) {
+        $options.UseGpu = $app.Gpu.Usable -and $app.Settings.EncoderMode -ne "Cpu"
+        $options.Crf = $QUALITY_CHOICES[$ui.MergeQualityCombo.SelectedIndex].Crf
+    }
+    if ($mode -eq "SpeedUp") {
+        $options.Ratio = (Get-SpeedUpRatioList)[$ui.MergeRatioCombo.SelectedIndex]
+    }
+    if ($mode -eq "TargetSize") {
+        $targetMB = 0
+        if (-not ([int]::TryParse($ui.MergeTargetBox.Text.Trim(), [ref]$targetMB) -and $targetMB -ge 1)) {
+            $options.Error = "Invalid target size: enter a whole number of MB, e.g. 180 or 2000."
+            return $options
+        }
+        $options.TargetMB = $targetMB
+    }
+    if ($ui.MergePresetCombo.SelectedIndex -eq 1) {
+        $options.Preset = "slow"
+    }
+
+    if ($mode -eq "Lossless") {
+        $fpsChoice = $LOSSLESS_FPS_CHOICES[$ui.MergeFpsCombo.SelectedIndex]
+        $options.Fps = @{ Args = $fpsChoice.Args; Filter = $fpsChoice.Filter }
+    } else {
+        $fpsChoice = $FPS_CHOICES[$ui.MergeFpsCombo.SelectedIndex]
+        $fpsFilter = ""
+        if ($fpsChoice.Vfr) {
+            $fpsFilter = Get-VfrFilter -fpsCap $fpsChoice.FpsCap -vfrType $VFR_TYPE_CHOICES[$ui.MergeVfrTypeCombo.SelectedIndex].Type
+        }
+        $options.Fps = @{ Args = $fpsChoice.Args; Filter = $fpsFilter }
+    }
+
+    # MergeAudioIncludeCombo shows only "Without audio" if no video has audio or the speed up is 7x or more
+    $options.WithAudio = $ui.MergeAudioIncludeCombo.IsEnabled -and $ui.MergeAudioIncludeCombo.SelectedIndex -eq 0
+    if ($options.WithAudio -and $mode -ne "TargetSize" -and $ui.MergeAudioCodecCombo.SelectedIndex -eq 0) {
+        $options.AacKbps = $merge.HighestAacKbps
+    }
+    if ($merge.LabelCounts.Count -gt 0) {
+        $options.SubtitleMode = $MERGE_SUBTITLE_CHOICES[$ui.MergeSubtitleCombo.SelectedIndex].Mode
+    }
+    return $options
+}
+
+# Start button in the Merge Library tab: checks the options, builds the plan (Get-MergePlan), then starts the merge
+# (Lossless: first the size estimate)
+function Start-Merge {
+    $ui = $app.Ui
+    $merge = $app.Merge
+    if (-not $merge) {
+        return
+    }
+    $showWarning = { param($text) [System.Windows.MessageBox]::Show($app.Window, $text, "HEVC Transcoder", "OK", "Warning") | Out-Null }
+    $options = Get-MergeSelectedOptions
+    if ($options.Error) {
+        & $showWarning $options.Error
+        return
+    }
+    $outputFolder = Get-MergeOutputFolder
+    if (-not $outputFolder) {
+        & $showWarning "The library is a whole drive: click Change... and select an output folder on another drive."
+        return
+    }
+    if (-not (Test-Path -LiteralPath $outputFolder -PathType Container)) {
+        & $showWarning "Output folder not found: $outputFolder"
+        return
+    }
+    if (Test-PathInsideFolder -path $outputFolder -folder $merge.LibraryFolder) {
+        & $showWarning "The output folder must not be inside the library (the output would be part of the library the next time)."
+        return
+    }
+    $groups = Get-SelectedMergeGroups
+    if ($options.Mode -eq "Lossless") {
+        foreach ($group in $groups) {
+            $groupInfos = @($group.Videos | ForEach-Object { $merge.VideoInfos[$_] })
+            $problem = Test-MergeLosslessPossible -videoInfos $groupInfos -keepEveryFrame ($options.Fps.Filter -eq "")
+            if ($problem) {
+                & $showWarning "Lossless is not possible: $problem. Please choose another mode."
+                return
+            }
+        }
+    }
+    $plans = Get-MergePlan -libraryFolder $merge.LibraryFolder -groups $groups -videoInfos $merge.VideoInfos -options $options -outputFolder $outputFolder
+    $planErrors = @($plans | Where-Object { $_.Error } | ForEach-Object { $_.Error })
+    if ($planErrors.Count -gt 0) {
+        & $showWarning ($planErrors -join "`n")
+        return
+    }
+    Save-AppSettings
+
+    Set-RunningUi -running $true
+    $ui.LogBox.Clear()
+    Add-LogLine "Library: $($merge.LibraryFolder)"
+    foreach ($plan in $plans) {
+        $durationText = [TimeSpan]::FromSeconds([math]::Round([double]$plan.TotalSeconds)).ToString("g")
+        Add-LogLine "Output: $(Join-Path $outputFolder $plan.Name).mp4 ($(Format-VideoCount -count $plan.Parts.Count), $durationText, $($plan.Format.Width)x$($plan.Format.Height))"
+    }
+    $app.PendingRequest = @{ Plans = $plans; Options = $options }
+
+    if ($options.Mode -eq "Lossless") {
+        Start-BackgroundJob -jobFunction "Invoke-MergeLosslessEstimateJob" -request @{ VideoInfos = $merge.AllInfos; Options = $options } -onFinished {
+            param($result)
+            Complete-MergeLosslessEstimate -result $result
+        }
+        return
+    }
+    Start-BackgroundJob -jobFunction "Invoke-MergeJob" -request $app.PendingRequest -onFinished {
+        param($result)
+        Complete-Transcode -result $result
+    }
+}
+
+# After the lossless size estimate of a merge: asks "Continue anyway?" if needed, then starts the merge
+function Complete-MergeLosslessEstimate {
+    param (
+        [hashtable]$result
+    )
+    if ($sync.CancelRequested -or $result.Status -ne "Done") {
+        Complete-Transcode -result @{ Status = "Cancelled"; Message = "Cancelled. No output file was written." }
+        return
+    }
+    $inputBytes = 0
+    foreach ($info in $app.Merge.AllInfos) {
+        $inputBytes += $info.SizeBytes
+    }
+    $inputMB = $inputBytes / 1MB
+    $question = ""
+    if ($result.EstimateMB -lt 0) {
+        $question = "Lossless: the size could not be estimated (no test encode worked). Lossless output is often larger than the input.`n`nContinue anyway?"
+    } else {
+        $estimateText = "Lossless: estimated output size about {0:N1} MB, input size {1:N1} MB." -f $result.EstimateMB, $inputMB
+        Add-LogLine $estimateText
+        $app.Ui.StatusText.Text = $estimateText
+        if ($result.EstimateMB -ge $inputMB) {
+            $question = "$estimateText`n`nThe output size may not be less than the input: lossless keeps every pixel exactly, also the compression artifacts of the input.`n`nContinue anyway?"
+        }
+    }
+    if ($question) {
+        $answer = [System.Windows.MessageBox]::Show($app.Window, $question, "HEVC Transcoder", "YesNo", "Warning", "No")
+        if ($answer -ne "Yes") {
+            Complete-Transcode -result @{ Status = "Cancelled"; Message = "Cancelled. No output file was written." }
+            return
+        }
+    }
+    Start-BackgroundJob -jobFunction "Invoke-MergeJob" -request $app.PendingRequest -onFinished {
+        param($result)
+        Complete-Transcode -result $result
+    }
 }
 #endregion
 
@@ -2328,6 +4218,7 @@ $WINDOW_XAML = @'
                     <ToggleButton Name="ModeWhatsAppTab" Style="{StaticResource TabToggleButton}" Content="WhatsApp 180MB"/>
                     <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Speed up"/>
                     <ToggleButton Name="ModeAllInOneTab" Style="{StaticResource TabToggleButton}" Content="All in one"/>
+                    <ToggleButton Name="ModeMergeTab"    Style="{StaticResource TabToggleButton}" Content="Merge Library"/>
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -2371,7 +4262,8 @@ $WINDOW_XAML = @'
 
         <!-- ===================== Input, output, options ===================== -->
         <!-- Only this middle part scrolls; the top bar and the Start / progress part always stay visible -->
-        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0">
+        <!-- The first 4 tabs: one input video -->
+        <ScrollViewer Name="SingleVideoPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0">
             <StackPanel Margin="0,0,10,2">
 
                 <!-- Input -->
@@ -2487,6 +4379,135 @@ $WINDOW_XAML = @'
             </StackPanel>
         </ScrollViewer>
 
+        <!-- The "Merge Library" tab: a folder of videos (same as Merger.ps1) -->
+        <ScrollViewer Name="MergePanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0" Visibility="Collapsed">
+            <StackPanel Margin="0,0,10,2">
+
+                <!-- Library -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="INPUT LIBRARY" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock Style="{StaticResource MutedText}" Margin="2,0,0,10"
+                                   Text="All videos of a folder and its subfolders, in human order (1. 2. ... 9. 10., not machine order), merged into 8-bit HEVC: one file, or one file per top-level folder, with a chapter for every video and the subtitles."/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox Name="MergeLibraryBox" Grid.Column="0" ToolTip="Type or paste the path of the library folder and press Enter"/>
+                            <TextBlock Name="MergeLibraryPlaceholderText" Grid.Column="0" IsHitTestVisible="False" Margin="10,0,0,0" VerticalAlignment="Center"
+                                       Style="{StaticResource MutedText}"
+                                       Text="Type or paste a folder path and press Enter, click Browse, or drag a folder onto this window"
+                                       Visibility="{Binding Text.IsEmpty, ElementName=MergeLibraryBox, Converter={StaticResource BoolToVisibility}}"/>
+                            <Button Name="MergeBrowseButton" Grid.Column="1" Margin="8,0,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE838;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                    <TextBlock Text="Browse..." VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                        <TextBlock Name="MergeInfoText" Style="{StaticResource MutedText}" Margin="2,8,0,0" Text="No library selected."/>
+                        <!-- The videos in merge order -->
+                        <TextBox Name="MergeListBox" Height="150" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="NoWrap"
+                                 VerticalContentAlignment="Top" Padding="8,6" FontFamily="Consolas" FontSize="12"
+                                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Output -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="OUTPUT" Style="{StaticResource SectionTitle}"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock TextWrapping="Wrap">
+                                    <Run Text="Output folder will be: " Foreground="{DynamicResource MutedForegroundColor}"/>
+                                    <Run Name="MergeOutputFolderRun" Text="(the folder that contains the library)"/>
+                                </TextBlock>
+                                <TextBlock TextWrapping="Wrap" Margin="0,4,0,0">
+                                    <Run Text="File names: " Foreground="{DynamicResource MutedForegroundColor}"/>
+                                    <Run Name="MergeOutputFilesRun" Text="-"/>
+                                </TextBlock>
+                                <Button Name="MergeDefaultOutputButton" Style="{StaticResource LinkButton}" Content="Use the folder that contains the library" HorizontalAlignment="Left" Margin="0,6,0,0" Visibility="Collapsed"/>
+                            </StackPanel>
+                            <Button Name="MergeChangeOutputButton" Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Top">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xED25;" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                    <TextBlock Text="Change..." VerticalAlignment="Center" Foreground="{DynamicResource ButtonForegroundColor}"/>
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <!-- Options -->
+                <Border Style="{StaticResource Card}">
+                    <StackPanel>
+                        <TextBlock Text="OPTIONS" Style="{StaticResource SectionTitle}"/>
+                        <WrapPanel Name="MergeOptionsPanel">
+                            <StackPanel Name="MergeModeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Merge mode" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeModeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeOutputField" Style="{StaticResource Field}">
+                                <TextBlock Text="Output" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeOutputCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeSubtitleField" Style="{StaticResource Field}">
+                                <TextBlock Text="Subtitles" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeSubtitleCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeRatioField" Style="{StaticResource Field}">
+                                <TextBlock Text="Speed up ratio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeRatioCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeQualityField" Style="{StaticResource Field}">
+                                <TextBlock Text="Video quality" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeQualityCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeTargetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Target size of each output file in MB (1 MB = 1,000,000 bytes)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Name="MergeTargetBox" Text="180"/>
+                            </StackPanel>
+                            <StackPanel Name="MergePresetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergePresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeFpsField" Style="{StaticResource Field}">
+                                <TextBlock Name="MergeFpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeFpsCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeVfrTypeField" Style="{StaticResource Field}">
+                                <TextBlock Text="VFR type" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeVfrTypeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeAudioIncludeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Include audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeAudioIncludeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeAudioCodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeAudioCodecCombo"/>
+                            </StackPanel>
+                        </WrapPanel>
+                        <TextBlock Name="MergeNoteText" Style="{StaticResource MutedText}" Margin="2,0,0,4"/>
+
+                        <!-- Encoder that will be used -->
+                        <Border Background="{DynamicResource MainBackgroundColor}" CornerRadius="6" Padding="10,8" Margin="0,8,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE950;" VerticalAlignment="Center" Margin="0,0,10,0" Foreground="{DynamicResource ToggleButtonOnColor}"/>
+                                <TextBlock Name="MergeEncoderText" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+
         <!-- ===================== Start, progress, log ===================== -->
         <Border Grid.Row="2" Background="{DynamicResource SurfaceBackgroundColor}" BorderBrush="{DynamicResource BorderColor}" BorderThickness="0,1,0,0" Padding="18,10,18,10">
             <StackPanel>
@@ -2589,6 +4610,16 @@ function Show-TranscoderWindow {
         PendingRequest     = $null
         LastOutputFilename = ""
         Updating           = $false
+        # Merge Library tab: Merge = the library that was read (Complete-MergeScan), $null if none;
+        # the indexes keep a choice while its list is filled again with other texts
+        Merge                  = $null
+        MergeLibraryText       = ""
+        MergeOutputFolder      = ""
+        MergeOutputIndex       = 0
+        MergeFpsIndex          = 0
+        MergeLosslessFpsIndex  = 0
+        MergeAudioIncludeIndex = 0
+        MergeAudioCodecIndex   = 0
     }
     $script:sync = [hashtable]::Synchronized(@{
         LogQueue        = New-Object System.Collections.Concurrent.ConcurrentQueue[string]
@@ -2612,6 +4643,27 @@ function Show-TranscoderWindow {
     }
     Set-ComboItems -combo $ui.RatioCombo -texts $ratioTexts -selectedIndex $ratioIndex
     Set-ComboItems -combo $ui.VfrTypeCombo -texts ($VFR_TYPE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $vfrTypeIndex
+
+    # Merge Library tab: lists with fixed texts, remembered choices (defaults: Reduce quality, subtitles Both, 2x, Good, Movie)
+    $mergeChoices = $null
+    if ($settings.Choices) {
+        $mergeChoices = $settings.Choices.Merge
+    }
+    if ($mergeChoices) {
+        $app.MergeOutputIndex = Get-SavedIndex -value $mergeChoices.OutputIndex -default 0
+        $app.MergeFpsIndex = Get-SavedIndex -value $mergeChoices.FpsIndex -default 0
+        $app.MergeLosslessFpsIndex = Get-SavedIndex -value $mergeChoices.LosslessFpsIndex -default 0
+        $app.MergeAudioIncludeIndex = Get-SavedIndex -value $mergeChoices.AudioIncludeIndex -default 0
+        $app.MergeAudioCodecIndex = Get-SavedIndex -value $mergeChoices.AudioCodecIndex -default 0
+        if ($mergeChoices.TargetMB) { $ui.MergeTargetBox.Text = [string]$mergeChoices.TargetMB }
+        if ($mergeChoices.OutputFolder -and (Test-Path -LiteralPath $mergeChoices.OutputFolder -PathType Container)) { $app.MergeOutputFolder = [string]$mergeChoices.OutputFolder }
+    }
+    Set-ComboItems -combo $ui.MergeModeCombo -texts ($MERGE_MODE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.ModeIndex -default 0)
+    Set-ComboItems -combo $ui.MergeSubtitleCombo -texts ($MERGE_SUBTITLE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.SubtitleIndex -default 3)
+    Set-ComboItems -combo $ui.MergeRatioCombo -texts $ratioTexts -selectedIndex (Get-SavedIndex -value $mergeChoices.RatioIndex -default ([array]::IndexOf((Get-SpeedUpRatioList), 2)))
+    Set-ComboItems -combo $ui.MergeQualityCombo -texts ($QUALITY_CHOICES[0..2] | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.QualityIndex -default 0)
+    Set-ComboItems -combo $ui.MergePresetCombo -texts @("Medium", "Slow") -selectedIndex (Get-SavedIndex -value $mergeChoices.PresetIndex -default 0)
+    Set-ComboItems -combo $ui.MergeVfrTypeCombo -texts ($VFR_TYPE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.VfrTypeIndex -default 0)
 
     # Restore the remembered choices
     $choices = $settings.Choices
@@ -2641,6 +4693,7 @@ function Show-TranscoderWindow {
     $ui.RememberMenuItem.IsChecked = $settings.RememberChoices
     Set-FfmpegVersionText -versionText (Get-FfmpegVersionText)
     Update-OptionsUi
+    $ui.StatusText.Text = Get-IdleStatusText
 
     # --- Top bar: drag the window, theme, settings, minimize / maximize / close ---
     $ui.TopBar.Add_MouseLeftButtonDown({
@@ -2736,6 +4789,7 @@ function Show-TranscoderWindow {
             param($sender, $e)
             $app.Mode = $sender.Tag
             Update-OptionsUi
+            $app.Ui.StatusText.Text = Get-IdleStatusText
         })
     }
 
@@ -2772,12 +4826,83 @@ function Show-TranscoderWindow {
         $e.Handled = $true
     })
     # Preview: the window gets the drop first, also when the video is dropped on the path text box
+    # A folder opens the Merge Library tab, a file the video tabs (Reduce quality if the Merge Library tab is open)
     $window.Add_PreviewDrop({
         param($sender, $e)
         $files = $e.Data.GetData([System.Windows.DataFormats]::FileDrop)
         if ($files) {
             $e.Handled = $true
-            Set-InputVideo -path $files[0]
+            if (Test-Path -LiteralPath $files[0] -PathType Container) {
+                $app.Mode = "Merge"
+                Set-MergeLibrary -path $files[0]
+            } else {
+                if ($app.Mode -eq "Merge") {
+                    $app.Mode = "Reduce"
+                }
+                Set-InputVideo -path $files[0]
+            }
+        }
+    })
+
+    # --- Merge Library tab: library folder (text box, Browse), output folder, options ---
+    $ui.MergeLibraryBox.Add_KeyDown({
+        param($sender, $e)
+        if ($e.Key -eq "Return") {
+            Set-MergeLibrary -path $app.Ui.MergeLibraryBox.Text
+        }
+    })
+    $ui.MergeLibraryBox.Add_LostKeyboardFocus({
+        if ($app.Ui.MergeLibraryBox.Text.Trim().Trim('"') -ne $app.MergeLibraryText) {
+            Set-MergeLibrary -path $app.Ui.MergeLibraryBox.Text
+        }
+    })
+    $ui.MergeBrowseButton.Add_Click({
+        $startFolder = ""
+        if ($app.Merge) {
+            $startFolder = $app.Merge.LibraryFolder
+        }
+        $folder = Select-Folder -title "Select the library folder" -startFolder $startFolder
+        if ($folder) {
+            Set-MergeLibrary -path $folder
+        }
+    })
+    $ui.MergeChangeOutputButton.Add_Click({
+        $folder = Select-Folder -title "Select the output folder" -startFolder (Get-MergeOutputFolder)
+        if ($folder) {
+            $app.MergeOutputFolder = $folder
+            Update-OptionsUi
+            Save-AppSettings
+        }
+    })
+    $ui.MergeDefaultOutputButton.Add_Click({
+        $app.MergeOutputFolder = ""
+        Update-OptionsUi
+        Save-AppSettings
+    })
+    foreach ($combo in @($ui.MergeModeCombo, $ui.MergeSubtitleCombo, $ui.MergeRatioCombo, $ui.MergeQualityCombo, $ui.MergePresetCombo, $ui.MergeVfrTypeCombo)) {
+        $combo.Add_SelectionChanged({ Update-OptionsUi })
+    }
+    $ui.MergeOutputCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MergeOutputCombo.SelectedIndex -ge 0) {
+            $app.MergeOutputIndex = $app.Ui.MergeOutputCombo.SelectedIndex
+            Update-OptionsUi
+        }
+    })
+    $ui.MergeFpsCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MergeFpsCombo.SelectedIndex -ge 0) {
+            if ((Get-SelectedMergeMode) -eq "Lossless") { $app.MergeLosslessFpsIndex = $app.Ui.MergeFpsCombo.SelectedIndex } else { $app.MergeFpsIndex = $app.Ui.MergeFpsCombo.SelectedIndex }
+            Update-OptionsUi
+        }
+    })
+    $ui.MergeAudioIncludeCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MergeAudioIncludeCombo.IsEnabled -and $app.Ui.MergeAudioIncludeCombo.SelectedIndex -ge 0) {
+            $app.MergeAudioIncludeIndex = $app.Ui.MergeAudioIncludeCombo.SelectedIndex
+            Update-OptionsUi
+        }
+    })
+    $ui.MergeAudioCodecCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MergeAudioCodecCombo.SelectedIndex -ge 0) {
+            $app.MergeAudioCodecIndex = $app.Ui.MergeAudioCodecCombo.SelectedIndex
         }
     })
 
@@ -2821,7 +4946,9 @@ function Show-TranscoderWindow {
     })
 
     # --- Start, Cancel, Show output ---
-    $ui.StartButton.Add_Click({ Start-Transcode })
+    $ui.StartButton.Add_Click({
+        if ($app.Mode -eq "Merge") { Start-Merge } else { Start-Transcode }
+    })
     $ui.CancelButton.Add_Click({ Stop-Transcode })
     $ui.OpenFolderButton.Add_Click({
         if ($app.LastOutputFilename -and (Test-Path -LiteralPath $app.LastOutputFilename)) {
@@ -2883,43 +5010,7 @@ function Start-HevcTranscoderApp {
         return
     }
 
-    # Ensure TLS 1.2
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
-
-    # Install Chocolatey if not already installed
-    if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
-        Write-Host "Installing Chocolatey..."
-        iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
-    }
-
-    # Install ffmpeg-full if not already installed
-    if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
-        Write-Host "Installing FFmpeg..."
-        choco install ffmpeg-full -y
-        # Read PATH again, so the just installed ffmpeg is found in this window
-        $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
-    }
-
-    # Update FFmpeg only if it is older than $REQUIRED_FFMPEG_VER (choco errors silenced, e.g. when not running as administrator)
-    $requiredVersion = ConvertTo-FullVersion -versionText $REQUIRED_FFMPEG_VER
-    $installedVersionText = Get-FfmpegVersionText
-    $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
-    if (-not $installedVersionText) {
-        # ffmpeg cannot be run in this window (e.g. just installed above), so there is nothing to compare
-    } elseif (-not $installedVersion) {
-        Write-Host "FFmpeg version `"$installedVersionText`" cannot be compared with $REQUIRED_FFMPEG_VER, FFmpeg is not updated."
-    } elseif ($installedVersion -lt $requiredVersion) {
-        Write-Host "FFmpeg $installedVersionText is older than $REQUIRED_FFMPEG_VER, updating FFmpeg..."
-        try { choco upgrade ffmpeg-full -y *> $null } catch {}
-        $installedVersionText = Get-FfmpegVersionText
-        $installedVersion = ConvertTo-FullVersion -versionText $installedVersionText
-        if ((-not $installedVersion) -or ($installedVersion -lt $requiredVersion)) {
-            Write-Host "FFmpeg is still $installedVersionText, the update did not work (it may need administrator rights, or Chocolatey does not have FFmpeg $REQUIRED_FFMPEG_VER yet)."
-        }
-    }
-
-    # Unblock the FFmpeg binaries (errors silenced)
-    try { Get-ChildItem "C:\ProgramData\chocolatey\lib\ffmpeg-full\tools\ffmpeg\bin" -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue } catch {}
+    Install-OrUpdateFfmpeg
 
     if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
         Write-Host "FFmpeg could not be found. Please close this window, open a new PowerShell and run the script again."
