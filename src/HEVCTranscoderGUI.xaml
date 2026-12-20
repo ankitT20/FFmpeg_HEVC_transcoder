@@ -4,7 +4,7 @@
         WindowStartupLocation="Manual"
         UseLayoutRounding="True"
         WindowStyle="SingleBorderWindow"
-        Width="1000" Height="800"
+        Width="1100" Height="800"
         MinWidth="760" MinHeight="480"
         AllowDrop="True"
         FontFamily="Segoe UI"
@@ -490,6 +490,7 @@
                     <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Speed up"/>
                     <ToggleButton Name="ModeAllInOneTab" Style="{StaticResource TabToggleButton}" Content="All in one"/>
                     <ToggleButton Name="ModeMergeTab"    Style="{StaticResource TabToggleButton}" Content="Merge Library"/>
+                    <ToggleButton Name="ModeAv1Tab"      Style="{StaticResource TabToggleButton}" Content="AV1 CPU (Beta)"/>
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -533,7 +534,7 @@
 
         <!-- ===================== Input, output, options ===================== -->
         <!-- Only this middle part scrolls; the top bar and the Start / progress part always stay visible -->
-        <!-- The first 4 tabs: one input video -->
+        <!-- The tabs with one input video: the first 4 and "AV1 CPU (Beta)" -->
         <ScrollViewer Name="SingleVideoPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0">
             <StackPanel Margin="0,0,10,2">
 
@@ -608,7 +609,7 @@
                                 <ComboBox Name="QualityCombo"/>
                             </StackPanel>
                             <StackPanel Name="CustomCrfField" Style="{StaticResource Field}">
-                                <TextBlock Text="CRF value (1 to 51, higher value means more compression)" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock Name="CustomCrfLabel" Text="CRF value (1 to 51, higher value means more compression)" Style="{StaticResource FieldLabel}"/>
                                 <TextBox Name="CustomCrfBox" Text="28"/>
                             </StackPanel>
                             <StackPanel Name="HdrField" Style="{StaticResource Field}">

@@ -1,5 +1,6 @@
 # HEVC Transcoder (GUI)
 # Window version of ReduceVideoQuality.ps1 and Merger.ps1: same options, same ffmpeg commands, output is tuned 8-bit HEVC.
+# The "AV1 CPU (Beta)" tab (only in this window) makes AV1 with SVT-AV1 on the CPU, see Get-Av1Command.
 #
 # HEVCTranscoderGUI.ps1 is built by src\Build.ps1 from src\HEVCTranscoderGUI.template.ps1, src\HEVCTranscoderGUI.xaml
 # and functions copied from ReduceVideoQuality.ps1 and src\Merger.template.ps1. To change it, change those files and run src\Build.ps1.
@@ -581,13 +582,35 @@ $AUDIO_CODEC_CHOICES = @(
     @{ Text = "AAC 128k";                                         Codec = "aac-128" }
 )
 
-# Modes = the 4 options of the text mode menu
+# AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1), see Get-Av1Command
+# Video quality: CRF 0 to 63 for SVT-AV1 (higher CRF = smaller file, lower quality), Good = 35 = the default CRF of SVT-AV1;
+# Crf -1 = Custom CRF (typed in the CRF box)
+$AV1_QUALITY_CHOICES = @(
+    @{ Text = "Good (Recommended, CRF 35)"; Crf = 35 },
+    @{ Text = "Normal (CRF 45)";            Crf = 45 },
+    @{ Text = "Low (CRF 55)";               Crf = 55 },
+    @{ Text = "Custom CRF";                 Crf = -1 }
+)
+# Preset: SVT-AV1 presets go from 0 (slowest, smallest file) to 13 (fastest);
+# the SVT-AV1 documentation recommends 4 to 6 as the balance of file size and encoding time
+$AV1_PRESET_CHOICES = @(
+    @{ Text = "Medium (default, recommended, SVT-AV1 preset 6)"; Preset = 6 },
+    @{ Text = "Slow (SVT-AV1 preset 4, takes longer)";           Preset = 4 }
+)
+# HDR: same order and modes as $HDR_CHOICES, with "AV1" in the text
+$AV1_HDR_CHOICES = @(
+    @{ Text = "Keep HDR, output 10-bit AV1";                         Mode = "keep" },
+    @{ Text = "Convert to SDR with tone mapping, output 8-bit AV1";  Mode = "tonemap" }
+)
+
+# Modes = the 4 options of the text mode menu, the Merge Library tab and the AV1 CPU (Beta) tab
 $MODES = @{
     Reduce   = @{ Tab = "ModeReduceTab";   Description = "HEVC at the chosen quality (CRF), or lossless." }
     WhatsApp = @{ Tab = "ModeWhatsAppTab"; Description = "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode." }
     SpeedUp  = @{ Tab = "ModeSpeedUpTab";  Description = "Speeds up video and audio by the ratio." }
     AllInOne = @{ Tab = "ModeAllInOneTab"; Description = "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB." }
     Merge    = @{ Tab = "ModeMergeTab";    Description = "Merges a library (a folder with videos, also in subfolders) into 8-bit HEVC, same as Merger.ps1." }
+    Av1      = @{ Tab = "ModeAv1Tab";      Description = "Beta: AV1 video at the chosen quality (CRF), encoded on the CPU with SVT-AV1 (libsvtav1). AV1 is newer than HEVC: older phones, TVs and players may not play it." }
 }
 
 # Merge Library tab: the questions of Merger.ps1 as lists (same order; the long explanations are in the notes under the options)
@@ -1947,6 +1970,41 @@ function Invoke-MergeGroup {
 #endregion
 
 
+#region ===== AV1 CPU (Beta) tab =====
+
+# Builds the ffmpeg command of the AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1), on the CPU only.
+# The filters (tone mapping, VFR) come from Get-VideoFilter, as for the CPU encode of Reduce quality; FPS and audio options are the same.
+# Encoder options, from the FFmpeg AV1 encoding guide (https://trac.ffmpeg.org/wiki/Encode/AV1) and the SVT-AV1 documentation:
+#   -crf N     = quality, 0 to 63 (SVT-AV1 default 35), higher = smaller file, lower quality
+#   -preset N  = 0 (slowest, smallest file) to 13 (fastest)
+#   -pix_fmt   = yuv420p (8-bit), or yuv420p10le (10-bit) when HDR is kept (Get-CpuPixelFormat)
+#   tune=0     = tuned for visual quality (sharper picture); the default tune=1 is tuned for the PSNR measure
+#   keyint=5s  = a keyframe every 5 seconds, whatever the frame rate. The SVT-AV1 default of 2-3 seconds is "quite short for
+#                most use cases" (FFmpeg guide). Players jump to keyframes when seeking; fewer keyframes = smaller file.
+#   No -tag:v: ffmpeg writes AV1 into MP4 with its standard tag "av01".
+# Tested with ffmpeg 9.1 (SVT-AV1 4.3.0): HDR10 and HLG kept as HDR keep their colour tags, mastering display and
+# content light level metadata; "VFR cap to 30" (Screen recording) gave the same frame timestamps as libx265.
+function Get-Av1Command {
+    param (
+        [string]$filename,
+        [string]$outputFilename,
+        [string]$hdrMode,
+        [int]$crf,
+        [int]$preset,
+        [hashtable]$fps,
+        [string]$audioArgs
+    )
+    $videoFilter = Get-VideoFilter -useGpu $false -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter
+    $filterArgs = ""
+    if ($videoFilter) {
+        $filterArgs = "-vf `"$videoFilter`""
+    }
+    $pixelFormat = Get-CpuPixelFormat -hdrMode $hdrMode
+    return "ffmpeg -i `"$filename`" $filterArgs -c:v libsvtav1 -crf $crf -preset $preset -pix_fmt $pixelFormat -svtav1-params tune=0:keyint=5s $($fps.Args) $audioArgs -movflags +faststart `"$outputFilename`""
+}
+#endregion
+
+
 #region ===== Audio options and input video details =====
 
 # Returns the ffmpeg audio options for an "Audio" choice, same rules as Get-AudioCodecArgs in ReduceVideoQuality.ps1
@@ -2661,7 +2719,8 @@ function Save-AppSettings {
         $ui = $app.Ui
         $settings.Choices = @{
             Mode              = $app.Mode
-            QualityIndex      = $ui.QualityCombo.SelectedIndex
+            QualityIndex      = $app.QualityIndex
+            Av1QualityIndex   = $app.Av1QualityIndex
             CustomCrf         = $ui.CustomCrfBox.Text
             HdrIndex          = $ui.HdrCombo.SelectedIndex
             PresetIndex       = $ui.PresetCombo.SelectedIndex
@@ -2835,6 +2894,9 @@ function Test-LosslessSelected {
 function Get-EncoderDecision {
     $gpu = $app.Gpu
     $cpuText = "CPU (libx265)"
+    if ($app.Mode -eq "Av1") {
+        return @{ UseGpu = $false; Text = "CPU (SVT-AV1, libsvtav1): the AV1 tab encodes on the CPU only." }
+    }
     if ($app.Mode -eq "WhatsApp") {
         return @{ UseGpu = $false; Text = "$($cpuText): 2-pass encoding runs on the CPU only (only 2-pass hits the 180MB target exactly)." }
     }
@@ -2889,33 +2951,51 @@ function Update-OptionFields {
 
     $ui.ModeDescriptionText.Text = $MODES[$mode].Description
 
-    # Video quality: 5 choices in Reduce quality, 3 in speed-up, none in WhatsApp
-    $qualityIndex = [math]::Max($ui.QualityCombo.SelectedIndex, 0)
+    # Video quality: 5 choices in Reduce quality, 3 in speed-up, none in WhatsApp, the AV1 list in the AV1 tab
+    # (the AV1 tab keeps its own choice in $app.Av1QualityIndex, the other tabs share $app.QualityIndex)
     if ($mode -eq "Reduce") {
-        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $qualityIndex
+        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.QualityIndex
     } elseif ($isSpeedUp) {
-        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES[0..2] | ForEach-Object { $_.Text }) -selectedIndex $qualityIndex
+        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES[0..2] | ForEach-Object { $_.Text }) -selectedIndex $app.QualityIndex
+    } elseif ($mode -eq "Av1") {
+        Set-ComboItems -combo $ui.QualityCombo -texts ($AV1_QUALITY_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.Av1QualityIndex
     }
     Set-Visible $ui.QualityField ($mode -ne "WhatsApp")
     Set-Visible $ui.RatioField $isSpeedUp
     $ratio = (Get-SpeedUpRatioList)[$ui.RatioCombo.SelectedIndex]
     $noAudioBySpeedUp = $isSpeedUp -and (Test-SpeedUpWithoutAudio -ratio $ratio)
     $lossless = Test-LosslessSelected
-    Set-Visible $ui.CustomCrfField ($mode -eq "Reduce" -and $QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf -eq -1)
+    $customCrfSelected = ($mode -eq "Reduce" -and $QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf -eq -1) -or
+                         ($mode -eq "Av1" -and $AV1_QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf -eq -1)
+    Set-Visible $ui.CustomCrfField $customCrfSelected
+    if ($mode -eq "Av1") {
+        $ui.CustomCrfLabel.Text = "CRF value (1 to 63, higher value means more compression)"
+    } else {
+        $ui.CustomCrfLabel.Text = "CRF value (1 to 51, higher value means more compression)"
+    }
 
     # HDR: only if the video is HDR, not for Lossless (Lossless keeps the source as it is)
     Set-Visible $ui.HdrField ([bool]($app.Input -and $app.Input.HdrType) -and -not $lossless)
     if ($app.Input -and $app.Input.HdrType) {
         $ui.HdrLabel.Text = "The video is detected as HDR ($($app.Input.HdrType))"
     }
+    $hdrChoices = $HDR_CHOICES
+    if ($mode -eq "Av1") {
+        $hdrChoices = $AV1_HDR_CHOICES
+    }
+    Set-ComboItems -combo $ui.HdrCombo -texts ($hdrChoices | ForEach-Object { $_.Text }) -selectedIndex $ui.HdrCombo.SelectedIndex
 
-    # Preset: the "Slow" time depends on the encoder (measured: CPU +70-120%, GPU +30-50%)
+    # Preset: the "Slow" time depends on the encoder (measured: CPU +70-120%, GPU +30-50%); the AV1 tab has the SVT-AV1 presets
     $encoder = Get-EncoderDecision
     $slowText = "Slow (about 70-120% more time)"
     if ($encoder.UseGpu) {
         $slowText = "Slow (about 30-50% more time)"
     }
-    Set-ComboItems -combo $ui.PresetCombo -texts @("Medium (default, recommended)", $slowText) -selectedIndex $ui.PresetCombo.SelectedIndex
+    $presetTexts = @("Medium (default, recommended)", $slowText)
+    if ($mode -eq "Av1") {
+        $presetTexts = @($AV1_PRESET_CHOICES | ForEach-Object { $_.Text })
+    }
+    Set-ComboItems -combo $ui.PresetCombo -texts $presetTexts -selectedIndex $ui.PresetCombo.SelectedIndex
 
     # FPS: Lossless has its own list (frames are only dropped, never duplicated)
     if ($lossless) {
@@ -2943,8 +3023,9 @@ function Update-OptionFields {
         $ui.AudioIncludeCombo.IsEnabled = $false
     }
     $withAudio = $hasAudio -and (-not $noAudioBySpeedUp) -and $ui.AudioIncludeCombo.SelectedIndex -eq 0
+    # Untouched only where the video is not sped up (Reduce quality and AV1)
     $codecChoices = $AUDIO_CODEC_CHOICES
-    if ($mode -eq "Reduce") {
+    if ($mode -in @("Reduce", "Av1")) {
         $codecChoices = $AUDIO_CODEC_CHOICES_WITH_UNTOUCHED
     }
     $codecIndex = [array]::IndexOf(@($codecChoices | ForEach-Object { $_.Codec }), $app.AudioCodec)
@@ -3065,7 +3146,7 @@ function Set-InputVideo {
 
 #region ===== Start: builds the commands from the options (same as the 4 options of the text mode) =====
 
-# Returns the options as values: Crf, HdrMode, Preset, Fps (Args, Filter), WithAudio, AudioArgs, AudioNote, Ratio
+# Returns the options as values: Crf, HdrMode, Preset, Av1Preset (AV1 tab), Fps (Args, Filter), WithAudio, AudioArgs, AudioNote, Ratio
 # Returns Error (text) if an entry is not valid
 function Get-SelectedOptions {
     $ui = $app.Ui
@@ -3073,15 +3154,19 @@ function Get-SelectedOptions {
     $options = @{ Error = "" }
 
     $options.Crf = 28
-    if ($mode -ne "WhatsApp") {
+    $maxCrf = 51
+    if ($mode -eq "Av1") {
+        $options.Crf = $AV1_QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf
+        $maxCrf = 63
+    } elseif ($mode -ne "WhatsApp") {
         $options.Crf = $QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf
     }
     if ($options.Crf -eq -1) {
         $parsedCrf = 0
-        if ([int]::TryParse($ui.CustomCrfBox.Text, [ref]$parsedCrf) -and $parsedCrf -ge 1 -and $parsedCrf -le 51) {
+        if ([int]::TryParse($ui.CustomCrfBox.Text, [ref]$parsedCrf) -and $parsedCrf -ge 1 -and $parsedCrf -le $maxCrf) {
             $options.Crf = $parsedCrf
         } else {
-            $options.Error = "Invalid CRF value: enter a whole number from 1 to 51."
+            $options.Error = "Invalid CRF value: enter a whole number from 1 to $maxCrf."
             return $options
         }
     }
@@ -3100,6 +3185,9 @@ function Get-SelectedOptions {
     $options.Preset = "medium"
     if ($ui.PresetCombo.SelectedIndex -eq 1) {
         $options.Preset = "slow"
+    }
+    if ($mode -eq "Av1") {
+        $options.Av1Preset = $AV1_PRESET_CHOICES[$ui.PresetCombo.SelectedIndex].Preset
     }
 
     if ($options.Crf -eq 0) {
@@ -3199,6 +3287,12 @@ function Get-TranscodeRequest {
             $request.CpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
             $request.StepText = "Speeding up"
             $request.TotalSeconds = $app.Input.DurationSeconds / $options.Ratio
+        }
+        "Av1" {
+            $request.Kind = "Encode"
+            $request.UseGpu = $false
+            $request.CpuCommand = Get-Av1Command -filename $filename -outputFilename $outputFilename -hdrMode $options.HdrMode -crf $options.Crf -preset $options.Av1Preset -fps $fps -audioArgs $options.AudioArgs
+            $request.StepText = "Encoding AV1"
         }
         "AllInOne" {
             # Temporary file in the output folder (never in the system temp folder), deleted at the end
@@ -3317,7 +3411,7 @@ function Set-RunningUi {
     )
     $ui = $app.Ui
     $names = @("ModeReduceTab", "ModeWhatsAppTab", "ModeSpeedUpTab", "ModeAllInOneTab", "InputPathBox", "BrowseButton", "ChangeOutputButton", "UseInputFolderButton", "OptionsPanel", "UpdateFfmpegMenuItem",
-               "ModeMergeTab", "MergeLibraryBox", "MergeBrowseButton", "MergeChangeOutputButton", "MergeDefaultOutputButton", "MergeOptionsPanel")
+               "ModeMergeTab", "ModeAv1Tab", "MergeLibraryBox", "MergeBrowseButton", "MergeChangeOutputButton", "MergeDefaultOutputButton", "MergeOptionsPanel")
     foreach ($name in $names) {
         $ui[$name].IsEnabled = -not $running
     }
@@ -4147,7 +4241,7 @@ $WINDOW_XAML = @'
         WindowStartupLocation="Manual"
         UseLayoutRounding="True"
         WindowStyle="SingleBorderWindow"
-        Width="1000" Height="800"
+        Width="1100" Height="800"
         MinWidth="760" MinHeight="480"
         AllowDrop="True"
         FontFamily="Segoe UI"
@@ -4633,6 +4727,7 @@ $WINDOW_XAML = @'
                     <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Speed up"/>
                     <ToggleButton Name="ModeAllInOneTab" Style="{StaticResource TabToggleButton}" Content="All in one"/>
                     <ToggleButton Name="ModeMergeTab"    Style="{StaticResource TabToggleButton}" Content="Merge Library"/>
+                    <ToggleButton Name="ModeAv1Tab"      Style="{StaticResource TabToggleButton}" Content="AV1 CPU (Beta)"/>
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -4676,7 +4771,7 @@ $WINDOW_XAML = @'
 
         <!-- ===================== Input, output, options ===================== -->
         <!-- Only this middle part scrolls; the top bar and the Start / progress part always stay visible -->
-        <!-- The first 4 tabs: one input video -->
+        <!-- The tabs with one input video: the first 4 and "AV1 CPU (Beta)" -->
         <ScrollViewer Name="SingleVideoPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="18,4,6,0">
             <StackPanel Margin="0,0,10,2">
 
@@ -4751,7 +4846,7 @@ $WINDOW_XAML = @'
                                 <ComboBox Name="QualityCombo"/>
                             </StackPanel>
                             <StackPanel Name="CustomCrfField" Style="{StaticResource Field}">
-                                <TextBlock Text="CRF value (1 to 51, higher value means more compression)" Style="{StaticResource FieldLabel}"/>
+                                <TextBlock Name="CustomCrfLabel" Text="CRF value (1 to 51, higher value means more compression)" Style="{StaticResource FieldLabel}"/>
                                 <TextBox Name="CustomCrfBox" Text="28"/>
                             </StackPanel>
                             <StackPanel Name="HdrField" Style="{StaticResource Field}">
@@ -5048,6 +5143,8 @@ function Show-TranscoderWindow {
         InputFilename      = ""
         Input              = $null
         CustomOutputFolder = ""
+        QualityIndex       = 0
+        Av1QualityIndex    = 0
         FpsIndex           = 0
         LosslessFpsIndex   = 0
         AudioIncludeIndex  = 0
@@ -5124,7 +5221,8 @@ function Show-TranscoderWindow {
         if ($choices.AudioCodec) { $app.AudioCodec = [string]$choices.AudioCodec }
         if ($choices.CustomCrf) { $ui.CustomCrfBox.Text = [string]$choices.CustomCrf }
         if ($choices.OutputFolder -and (Test-Path -LiteralPath $choices.OutputFolder -PathType Container)) { $app.CustomOutputFolder = [string]$choices.OutputFolder }
-        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES | ForEach-Object { $_.Text }) -selectedIndex ([int]$choices.QualityIndex)
+        $app.QualityIndex = Get-SavedIndex -value $choices.QualityIndex -default 0
+        $app.Av1QualityIndex = Get-SavedIndex -value $choices.Av1QualityIndex -default 0
         Set-ComboItems -combo $ui.PresetCombo -texts @("Medium", "Slow") -selectedIndex ([int]$choices.PresetIndex)
         Set-ComboItems -combo $ui.HdrCombo -texts ($HDR_CHOICES | ForEach-Object { $_.Text }) -selectedIndex ([int]$choices.HdrIndex)
     } else {
@@ -5218,6 +5316,7 @@ function Show-TranscoderWindow {
         $app.Ui.SettingsPopup.IsOpen = $false
         $about = "HEVC Transcoder $APP_VERSION`n`n" +
                  "Output is tuned 8-bit HEVC (10-bit only when an HDR video is kept as HDR, or for Lossless of a 10-bit video).`n" +
+                 "AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1) on the CPU, 8-bit (10-bit only when an HDR video is kept as HDR).`n" +
                  "Same options and ffmpeg commands as ReduceVideoQuality.ps1.`n`n" +
                  "FFmpeg: $(Get-FfmpegVersionText)`n" +
                  "GPU: $($app.Gpu.Name)`n`n" +
@@ -5371,7 +5470,13 @@ function Show-TranscoderWindow {
     })
 
     # --- Options: lists that change other fields ---
-    $ui.QualityCombo.Add_SelectionChanged({ Update-OptionsUi })
+    # The AV1 tab keeps its own quality choice, the other tabs share one
+    $ui.QualityCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.QualityCombo.SelectedIndex -ge 0) {
+            if ($app.Mode -eq "Av1") { $app.Av1QualityIndex = $app.Ui.QualityCombo.SelectedIndex } else { $app.QualityIndex = $app.Ui.QualityCombo.SelectedIndex }
+            Update-OptionsUi
+        }
+    })
     $ui.AudioIncludeCombo.Add_SelectionChanged({
         if (-not $app.Updating -and $app.Ui.AudioIncludeCombo.IsEnabled) {
             $app.AudioIncludeIndex = $app.Ui.AudioIncludeCombo.SelectedIndex
@@ -5389,7 +5494,7 @@ function Show-TranscoderWindow {
     $ui.AudioCodecCombo.Add_SelectionChanged({
         if (-not $app.Updating -and $app.Ui.AudioCodecCombo.SelectedIndex -ge 0) {
             $choices = $AUDIO_CODEC_CHOICES
-            if ($app.Mode -eq "Reduce") { $choices = $AUDIO_CODEC_CHOICES_WITH_UNTOUCHED }
+            if ($app.Mode -in @("Reduce", "Av1")) { $choices = $AUDIO_CODEC_CHOICES_WITH_UNTOUCHED }
             $app.AudioCodec = $choices[$app.Ui.AudioCodecCombo.SelectedIndex].Codec
         }
     })

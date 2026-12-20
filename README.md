@@ -26,6 +26,7 @@ Reduce the quality · make a video of exactly 180 MB for WhatsApp · speed up vi
 - ⏩ **Speed up**: 1.25x to 20x, video and audio together.
 - 🧩 **All in one**: speed up, then 180 MB if the sped-up video is still larger.
 - 📚 **Merge Library**: a whole folder of videos (also nested folders) into one file, with a chapter for every video and all subtitles. Stops and continues where it stopped, and shows the total time left.
+- 🧪 **AV1 CPU (Beta)** (window only): one video into AV1 with SVT-AV1 on the CPU, see [AV1 CPU (Beta)](#-av1-cpu-beta).
 - ⚡ **Intel Quick Sync** (`hevc_qsv`) for speed, with automatic fallback to the CPU (`libx265`).
 - 🌗 **HDR aware**: keep HDR as 10-bit HEVC, or tone map it to 8-bit SDR.
 - 📈 **Live graphs**: frames per second, CPU and GPU usage, from the start of the encode to its end.
@@ -79,6 +80,7 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercont
 | ⏩ Speed up (3) | Video and audio sped up by the ratio | GPU with CPU fallback |
 | 🧩 All in one (4) | Speed up, then a 2-pass encode to 180 MB if the sped-up video is over 180 MB | Speed up: GPU with CPU fallback. 2-pass: CPU |
 | 📚 Merge Library | A folder of videos merged into one file (or one per top-level folder), see [Merge a library](#-merge-a-library) | GPU with CPU fallback. 2-pass and Lossless: CPU |
+| 🧪 AV1 CPU (Beta), window only | AV1 at the chosen quality (CRF), see [AV1 CPU (Beta)](#-av1-cpu-beta) | CPU only (SVT-AV1) |
 
 ### Options
 
@@ -100,7 +102,7 @@ Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180 MB
 
 ## 🪟 The window
 
-- 🗂️ **Tabs**: the 4 options above, and **Merge Library**.
+- 🗂️ **Tabs**: the 4 options above, **Merge Library** and **AV1 CPU (Beta)**.
 - 📥 **Input video**: type or paste a path and press Enter, **Browse...**, or drag a video onto the window. The line below shows resolution, fps, codec, pixel format, duration, size, audio and HDR/SDR.
 - 📤 **Output**: "Output folder will be: ..." with **Change...**, and the file name that will be used.
 - 🔌 **Encoder line**: where the encode runs and why (GPU, or CPU for 2-pass, Lossless, "CPU only", or a codec the GPU does not decode).
@@ -123,6 +125,40 @@ Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180 MB
 - Settings are saved in `%AppData%\HEVCTranscoder\settings.json`: theme, encoder and "Remember my choices" always, the output folder and the last used options only if "Remember my choices" is on.
 - Graphs: the CPU usage is the Windows counter "% Processor Utility", the number Task Manager shows (at most 100%). The GPU usage is the busiest engine of the GPU (3D, Video Decode, Video Processing, ...), counted over all programs, like in Task Manager. The counters are read in the background; right after the window opens they need a few seconds, so the first points of the usage graph can be missing. A long merge keeps at most 1200 points (then a point every 2 s, 4 s, ...).
 - Differences to text mode: "Continue anyway?" for Lossless is a Yes/No dialog. If the GPU detection is not certain, the window does not ask "Prefer {GPU name}?" but uses the GPU if the test encode worked (choose CPU only in settings to avoid it).
+
+</details>
+
+## 🧪 AV1 CPU (Beta)
+
+A tab of the window only (not in text mode): one video into **AV1** in MP4, encoded on the CPU with **SVT-AV1** (`libsvtav1`), the AV1 encoder the [FFmpeg AV1 guide](https://trac.ffmpeg.org/wiki/Encode/AV1) focuses on. AV1 is newer than HEVC: older phones, TVs and players may not play it.
+
+| Option | Choices |
+|---|---|
+| Video quality | **Good (CRF 35, the SVT-AV1 default)**, Normal (CRF 45), Low (CRF 55), Custom CRF (1 to 63). Higher CRF = smaller file, lower quality. AV1 CRF numbers are on a different scale than HEVC CRF numbers. |
+| HDR (only for HDR10/PQ or HLG video) | **Keep HDR, output 10-bit AV1**, Convert to SDR with tone mapping, output 8-bit AV1 |
+| Preset | **Medium (SVT-AV1 preset 6)**, Slow (SVT-AV1 preset 4). SVT-AV1 presets go from 0 (slowest, smallest file) to 13 (fastest); its documentation recommends 4 to 6. |
+| FPS, VFR type, Include audio | Same as Reduce quality |
+| Audio | Untouched, **AAC, original bitrate up to 320k**, AAC 128k (same rules as Reduce quality) |
+
+The command, with the same filters (tone mapping, VFR) as a CPU encode of Reduce quality:
+
+```
+ffmpeg -i input -c:v libsvtav1 -crf 35 -preset 6 -pix_fmt yuv420p -svtav1-params tune=0:keyint=5s <fps> <audio> -movflags +faststart output.mp4
+```
+
+- `tune=0`: tuned for visual quality (a sharper picture) instead of the PSNR measure (the SVT-AV1 default, `tune=1`).
+- `keyint=5s`: a keyframe every 5 seconds. The SVT-AV1 default of 2-3 seconds is "quite short for most use cases" (FFmpeg AV1 guide); players jump to keyframes when seeking, and fewer keyframes make the file smaller.
+- 8-bit (`yuv420p`), 10-bit (`yuv420p10le`) only when HDR is kept.
+
+**Beta: not included (yet):** Lossless, speed-up, 180 MB and target size (2-pass), Merge Library, and AV1 on the GPU (the Iris Xe this was developed on cannot encode AV1).
+
+<details>
+<summary>What was tested (FFmpeg 9.1, SVT-AV1 4.3.0)</summary>
+
+- HDR10 and HLG kept as HDR: the output keeps the colour tags (BT.2020, PQ / HLG), the mastering display and the content light level metadata.
+- Tone mapping: the output is BT.709 SDR, without HDR metadata.
+- "VFR cap to 30" (Screen recording): the same frame timestamps as the HEVC CPU encode (libx265).
+- Every test output decodes in FFmpeg without errors and has the MP4 index at the start (`+faststart`). Playback in players and on phones was not tested.
 
 </details>
 
