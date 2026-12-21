@@ -99,13 +99,42 @@ pub const VFR_TYPE_CHOICES: [(&str, &str); 2] = [
     ("Screen recording (also removes frames that are nearly the same, e.g. a still screen)", "screen"),
 ];
 
-pub const AUDIO_CHOICES: [(&str, &str); 4] = [
-    ("Untouched (original audio, not re-encoded)", "untouched"),
-    ("AAC, original bitrate up to 320k (recommended)", "aac"),
-    ("AAC 128k", "aac128"),
-    ("Without audio", "none"),
+pub const AUDIO_INCLUDE_CHOICES: [&str; 2] = ["With audio", "Without audio"];
+
+// "Use mono?" is shown only when check-audio finds left and right the same; "Type of audio" always (same texts as Windows)
+pub const MONO_CHOICES: [&str; 2] = ["Yes, mono (recommended)", "No, keep stereo"];
+pub const AUDIO_TYPE_CHOICES: [&str; 2] = [
+    "Mixed or music (movies, songs, most videos) (recommended)",
+    "Human voice only (lectures, talks, podcasts, calls)",
 ];
-pub const DEFAULT_AUDIO_INDEX: usize = 1;
+
+// The Audio list: one fixed list with the same texts and order as Windows (Get-AudioChoiceList), so every choice is
+// always at the same place; the choices that do not fit the answers are disabled, never removed. (text, --audio key)
+pub const AUDIO_CHOICES: [(&str, &str); 12] = [
+    ("Untouched (original audio, not re-encoded)", "untouched"),
+    ("AAC, original bitrate up to 320k", "aac-up-to-320"),
+    ("AAC, original bitrate up to 160k", "aac-up-to-160"),
+    ("AAC 128k", "aac-128"),
+    ("AAC 96k", "aac-96"),
+    ("AAC 64k", "aac-64"),
+    ("Opus 128k", "opus-128"),
+    ("Opus 96k", "opus-96"),
+    ("Opus 64k", "opus-64"),
+    ("Opus 40k", "opus-40"),
+    ("Opus 32k", "opus-32"),
+    ("Opus 24k", "opus-24"),
+];
+
+// The Audio choices that fit the answers, and the recommended one (same rules as Get-AudioChoiceRules on Windows).
+// The voice bitrates are generous on purpose: a lecture or talk is kept for its content, so every word must stay clear.
+pub fn audio_rules(mono: bool, voice: bool) -> (&'static [&'static str], &'static str) {
+    match (voice, mono) {
+        (true, true) => (&["aac-96", "aac-64", "opus-32", "opus-24"], "opus-32"),
+        (true, false) => (&["untouched", "aac-up-to-320", "aac-128", "aac-96", "opus-40", "opus-32"], "opus-40"),
+        (false, true) => (&["aac-up-to-160", "aac-128", "opus-128", "opus-96", "opus-64"], "opus-64"),
+        (false, false) => (&["untouched", "aac-up-to-320", "aac-128", "opus-128", "opus-96"], "opus-96"),
+    }
+}
 
 // The fields of the form, top to bottom; some are shown only when they matter (App::visible_fields)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +148,9 @@ pub enum Field {
     Hdr,
     Fps,
     VfrType,
+    IncludeAudio,
+    Mono,
+    AudioType,
     Audio,
     Start,
 }
@@ -135,6 +167,9 @@ impl Field {
             Field::Hdr => "HDR",
             Field::Fps => "FPS",
             Field::VfrType => "VFR type",
+            Field::IncludeAudio => "Include audio",
+            Field::Mono => "Use mono?",
+            Field::AudioType => "Type of audio",
             Field::Audio => "Audio",
             Field::Start => "",
         }

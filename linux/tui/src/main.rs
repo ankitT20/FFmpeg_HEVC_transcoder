@@ -19,6 +19,8 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
     ratatui::restore();
+    // the left/right check may still run; it must not outlive the window
+    app.stop_audio_check();
     app.save_settings();
     result
 }

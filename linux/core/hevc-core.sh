@@ -6,6 +6,7 @@
 # Commands:
 #   hevc-core.sh version
 #   hevc-core.sh probe <video>
+#   hevc-core.sh check-audio <video>
 #   hevc-core.sh estimate-lossless [options] <video>
 #   hevc-core.sh encode [options] [--dry-run] <video>
 #
@@ -17,12 +18,20 @@
 #                                              default original; lossless: original|60|30|24 (= at most N, frames only dropped)
 #   --vfr-type movie|screen                    default movie (only for the vfr choices)
 #   --hdr keep|tonemap                         default keep (only for HDR videos, not for lossless)
-#   --audio untouched|aac|aac128|none          default aac (AAC, original bitrate up to 320k)
+#   --audio <choice>                           default opus-96. The Audio list, same order as on Windows:
+#                                              untouched, aac-up-to-320, aac-up-to-160, aac-128, aac-96, aac-64,
+#                                              opus-128, opus-96, opus-64, opus-40, opus-32, opus-24, none
+#                                              (aac and aac128 are the older names of aac-up-to-320 and aac-128)
+#   --mono yes|no                              default no; yes = the audio is mixed down to 1 channel, (L+R)/2.
+#                                              The TUI offers it only if check-audio finds left and right the same.
+#                                              More than 2 channels (5.1, 7.1) are always mixed down to stereo when re-encoded.
 #   --output-dir <folder>                      default: the folder of the video
 #   --dry-run                                  encode: print the ffmpeg command and stop
 #
 # Output (stdout): one "key=value" per line, read by the TUI. ffmpeg's own messages go to stderr.
 #   probe:              duration_s, video_codec, width, height, pix_fmt, hdr, audio (yes|no), audio_codec, audio_kbps
+#   check-audio:        channels, duration_us, ffmpeg's -progress lines, then correlation, all_mono (yes|no),
+#                       same_left_right (yes|no), text
 #   estimate-lossless:  note, video_mb, audio_mb, output_mb, input_mb, larger_than_input (yes|no)
 #   encode:             note, output, command, duration_us, then ffmpeg's -progress lines (out_time_us, fps, speed,
 #                       progress=continue|end), then result (done|failed|cancelled), exit_code, size_bytes
@@ -132,7 +141,8 @@ parse_options() {
     OPT_FPS="original"
     OPT_VFR_TYPE="movie"
     OPT_HDR="keep"
-    OPT_AUDIO="aac"
+    OPT_AUDIO="opus-96"
+    OPT_MONO="no"
     OPT_OUTPUT_DIR=""
     OPT_DRY_RUN="no"
     INPUT=""
@@ -145,6 +155,7 @@ parse_options() {
             --vfr-type) OPT_VFR_TYPE="${2:-}"; shift 2 ;;
             --hdr) OPT_HDR="${2:-}"; shift 2 ;;
             --audio) OPT_AUDIO="${2:-}"; shift 2 ;;
+            --mono) OPT_MONO="${2:-}"; shift 2 ;;
             --output-dir) OPT_OUTPUT_DIR="${2:-}"; shift 2 ;;
             --dry-run) OPT_DRY_RUN="yes"; shift ;;
             --) INPUT="${2:-}"; shift $# ;;
@@ -165,7 +176,8 @@ validate_options() {
     case "$OPT_PRESET" in medium|slow) ;; *) die "--preset must be medium or slow" ;; esac
     case "$OPT_VFR_TYPE" in movie|screen) ;; *) die "--vfr-type must be movie or screen" ;; esac
     case "$OPT_HDR" in keep|tonemap) ;; *) die "--hdr must be keep or tonemap" ;; esac
-    case "$OPT_AUDIO" in untouched|aac|aac128|none) ;; *) die "--audio must be untouched, aac, aac128 or none" ;; esac
+    [ -n "$(audio_choice "$OPT_AUDIO")" ] || die "--audio must be one of untouched, aac-up-to-320, aac-up-to-160, aac-128, aac-96, aac-64, opus-128, opus-96, opus-64, opus-40, opus-32, opus-24, none"
+    case "$OPT_MONO" in yes|no) ;; *) die "--mono must be yes or no" ;; esac
 
     local maxCrf=51
     if [ "$OPT_CODEC" = "av1" ]; then
@@ -289,46 +301,79 @@ set_encoder_args() {
     fi
 }
 
-# AAC_KBPS for "AAC, original bitrate up to 320k": the original kbit/s, at most 320 (320 if it cannot be read, with a note)
-set_aac_kbps() {
-    local originalKbps
-    originalKbps="$(audio_kbps "$INPUT")"
-    if [ "$originalKbps" -eq 0 ]; then
-        echo "note=Original audio bitrate could not be read, using AAC 320k."
-        AAC_KBPS=320
-    elif [ "$originalKbps" -lt 320 ]; then
-        AAC_KBPS="$originalKbps"
-    else
-        AAC_KBPS=320
-    fi
+# The Audio list: the same keys, order and bitrates as Get-AudioChoiceList on Windows.
+# Prints "<encoder> <kbit/s> <max kbit/s>": kbit/s 0 = the original bitrate, but at most <max>; "" for an unknown key.
+# aac and aac128 are the older names of aac-up-to-320 and aac-128.
+audio_choice() {
+    case "$1" in
+        untouched) echo "copy 0 0" ;;
+        aac-up-to-320 | aac) echo "aac 0 320" ;;
+        aac-up-to-160) echo "aac 0 160" ;;
+        aac-128 | aac128) echo "aac 128 0" ;;
+        aac-96) echo "aac 96 0" ;;
+        aac-64) echo "aac 64 0" ;;
+        opus-128) echo "libopus 128 0" ;;
+        opus-96) echo "libopus 96 0" ;;
+        opus-64) echo "libopus 64 0" ;;
+        opus-40) echo "libopus 40 0" ;;
+        opus-32) echo "libopus 32 0" ;;
+        opus-24) echo "libopus 24 0" ;;
+        none) echo "none 0 0" ;;
+        *) echo "" ;;
+    esac
 }
 
-# AUDIO_ARGS for the audio choice
+# AUDIO_ARGS and AUDIO_KBPS (for the size estimate) for the audio choice, same rules as Get-AudioArgs on Windows:
 #   untouched = -c:a copy, only for aac, mp3, ac3, eac3, opus (others cannot go into MP4 or do not play on many devices)
-#   aac = -c:a aac -b:a <original, at most 320>k; aac128 = -c:a aac -b:a 128k; none (or no audio track) = -an
+#               and get AAC up to 320k; none (or no audio track) = -an
+#   --mono yes: mixed down to 1 channel, (L+R)/2; more than 2 channels (5.1, 7.1) are mixed down to stereo when re-encoded
+#   The mix-down is "aresample=ochl=<layout>:rematrix_maxval=1": "-ac" alone keeps the full mix gain for encoders that take
+#   float samples (aac), so stereo to mono came out 3 dB louder and 5.1 to stereo 7.7 dB louder in tests (loud parts clip).
 set_audio_args() {
-    local audioCodec
+    local audioCodec encoder kbps maxKbps originalKbps channels untouchedNote=""
     audioCodec="$(stream_value a:0 codec_name "$INPUT")"
+    AUDIO_KBPS=0
     if [ -z "$audioCodec" ]; then
         echo "note=No audio track found in the video, output will be without audio."
         AUDIO_ARGS=(-an)
         return
     fi
-    case "$OPT_AUDIO" in
-        none) AUDIO_ARGS=(-an) ;;
-        aac128) AUDIO_ARGS=(-c:a aac -b:a 128k) ;;
-        untouched)
-            if [[ "$COPYABLE_AUDIO_CODECS" == *" $audioCodec "* ]]; then
-                AUDIO_ARGS=(-c:a copy)
-            else
-                set_aac_kbps
-                echo "note=Untouched audio is not possible: the original audio is $audioCodec, which cannot be copied into MP4 or does not play on many devices in MP4. Using AAC ${AAC_KBPS}k instead."
-                AUDIO_ARGS=(-c:a aac -b:a "${AAC_KBPS}k")
-            fi ;;
-        *)
-            set_aac_kbps
-            AUDIO_ARGS=(-c:a aac -b:a "${AAC_KBPS}k") ;;
-    esac
+    read -r encoder kbps maxKbps <<<"$(audio_choice "$OPT_AUDIO")"
+    if [ "$encoder" = "none" ]; then
+        AUDIO_ARGS=(-an)
+        return
+    fi
+    if [ "$encoder" = "copy" ]; then
+        if [[ "$COPYABLE_AUDIO_CODECS" == *" $audioCodec "* ]]; then
+            AUDIO_ARGS=(-c:a copy)
+            AUDIO_KBPS="$(audio_kbps "$INPUT")"
+            return
+        fi
+        untouchedNote="Untouched audio is not possible: the original audio is $audioCodec, which cannot be copied into MP4 or does not play on many devices in MP4."
+        read -r encoder kbps maxKbps <<<"$(audio_choice aac-up-to-320)"
+    fi
+    if [ "$kbps" -eq 0 ]; then
+        originalKbps="$(audio_kbps "$INPUT")"
+        if [ "$originalKbps" -eq 0 ]; then
+            kbps="$maxKbps"
+            echo "note=Original audio bitrate could not be read, using AAC ${kbps}k."
+        elif [ "$originalKbps" -lt "$maxKbps" ]; then
+            kbps="$originalKbps"
+        else
+            kbps="$maxKbps"
+        fi
+    fi
+    if [ -n "$untouchedNote" ]; then
+        echo "note=$untouchedNote Using AAC ${kbps}k instead."
+    fi
+    AUDIO_KBPS="$kbps"
+    AUDIO_ARGS=(-c:a "$encoder" -b:a "${kbps}k")
+    channels="$(stream_value a:0 channels "$INPUT")"
+    if [ "$OPT_MONO" = "yes" ] && [ "${channels:-0}" -ne 1 ]; then
+        AUDIO_ARGS+=(-af "aresample=ochl=mono:rematrix_maxval=1")
+    elif [ "${channels:-0}" -gt 2 ]; then
+        AUDIO_ARGS+=(-af "aresample=ochl=stereo:rematrix_maxval=1")
+    fi
 }
 
 # Builds the whole encode command into CMD (same order of options as on Windows)
@@ -367,7 +412,9 @@ cancel_encode() {
         kill -TERM "$FFMPEG_PID" 2>/dev/null
         wait "$FFMPEG_PID" 2>/dev/null
     fi
-    rm -f -- "$OUTPUT"
+    if [ -n "${OUTPUT:-}" ]; then
+        rm -f -- "$OUTPUT"
+    fi
     echo "result=cancelled"
     echo "exit_code=130"
     exit 130
@@ -407,6 +454,64 @@ encode_video() {
     echo "size_bytes=$(stat -c %s -- "$OUTPUT")"
 }
 
+# ===== check-audio =====
+
+# Left/right check, same as Get-StereoCorrelation on Windows: how alike the left and right channels are, as one number
+# for the whole audio track. correlation = (M^2 - S^2) / (M^2 + S^2), with mid M = (L+R)/2 and side S = (L-R)/2, from
+# the RMS levels of the whole track (pan makes mid and side, astats measures them). Above 0.99 the side is more than
+# 23 dB below the mid, so a mono mix keeps more than 99.5% of the sound energy: then the TUI asks "Use mono?".
+# More than 2 channels are checked on the same stereo mix-down the encode makes. Cancel: SIGTERM, as for encode.
+check_audio() {
+    local input="$1" channels filter correlation
+    channels="$(stream_value a:0 channels "$input")"
+    [ -n "$channels" ] || die "no audio track in $input"
+    echo "channels=$channels"
+    if [ "$channels" -eq 1 ]; then
+        echo "all_mono=yes"
+        echo "same_left_right=no"
+        echo "text=The audio is mono already (1 channel), the mono choices are used."
+        return 0
+    fi
+    filter="pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,astats=measure_perchannel=RMS_level:measure_overall=none"
+    if [ "$channels" -gt 2 ]; then
+        filter="aresample=ochl=stereo:rematrix_maxval=1,$filter"
+    fi
+    echo "duration_us=$(awk -v s="$(duration_seconds "$input")" 'BEGIN { printf "%d", s * 1000000 }')"
+    # astats writes its result to stderr at the end; it goes to a temporary file, deleted when the check ends
+    CHECK_REPORT="$(mktemp)"
+    OUTPUT=""
+    trap 'rm -f -- "$CHECK_REPORT"; cancel_encode' INT TERM
+    ffmpeg -hide_banner -nostdin -nostats -progress pipe:1 -i "$input" -map 0:a:0 -af "$filter" -f null - 2>"$CHECK_REPORT" &
+    FFMPEG_PID=$!
+    wait "$FFMPEG_PID"
+    local exitCode=$?
+    trap - INT TERM
+    # Channel 1 = mid, channel 2 = side; "-inf" = silent (no side: left and right are the same)
+    correlation="$(grep -oE 'RMS level dB: [^ ]+' "$CHECK_REPORT" | awk '{ print $4 }' | awk '
+        NR == 1 { mid = $1 } NR == 2 { side = $1 }
+        END {
+            if (NR < 2) exit
+            if (side == "-inf") r = 1; else if (mid == "-inf") r = -1
+            else { k = 10 ^ ((side - mid) / 10); r = (1 - k) / (1 + k) }
+            printf "%.4f", r
+        }')"
+    rm -f -- "$CHECK_REPORT"
+    echo "all_mono=no"
+    if [ "$exitCode" -ne 0 ] || [ -z "$correlation" ]; then
+        echo "same_left_right=no"
+        echo "text=The left/right check did not work, the audio stays stereo."
+        return 1
+    fi
+    echo "correlation=$correlation"
+    if awk -v r="$correlation" 'BEGIN { exit !(r > 0.99) }'; then
+        echo "same_left_right=yes"
+        echo "text=Left and right are the same (correlation $correlation): a mono mix keeps more than 99.5% of the sound."
+    else
+        echo "same_left_right=no"
+        echo "text=Left and right are different (correlation $correlation), the audio stays stereo."
+    fi
+}
+
 # ===== estimate-lossless =====
 
 # Estimates the output size of a lossless encode without writing a file (-f null), same rules as Windows:
@@ -442,17 +547,7 @@ estimate_lossless() {
         kib="$(grep -oE 'video:[0-9]+(KiB|kB)' <<<"$report" | tail -n 1 | grep -oE '[0-9]+')"
         encodedKiB=$((encodedKiB + ${kib:-0}))
     done
-    local audioKbps=0
-    case "${AUDIO_ARGS[0]}" in
-        -an) audioKbps=0 ;;
-        *)
-            if [ "${AUDIO_ARGS[1]}" = "copy" ]; then
-                audioKbps="$(audio_kbps "$INPUT")"
-            else
-                audioKbps="${AUDIO_ARGS[3]%k}"
-            fi ;;
-    esac
-    awk -v kib="$encodedKiB" -v d="$duration" -v akbps="$audioKbps" -v inBytes="$(stat -c %s -- "$INPUT")" 'BEGIN {
+    awk -v kib="$encodedKiB" -v d="$duration" -v akbps="$AUDIO_KBPS" -v inBytes="$(stat -c %s -- "$INPUT")" 'BEGIN {
         video = kib / 1024
         if (d > 15) video = video / 15 * d
         audio = akbps * 1000 / 8 * d / 1048576
@@ -474,11 +569,14 @@ main() {
         probe)
             [ -f "${1:-}" ] || die "video not found: ${1:-}"
             probe_video "$(realpath -- "$1")" ;;
+        check-audio)
+            [ -f "${1:-}" ] || die "video not found: ${1:-}"
+            check_audio "$(realpath -- "$1")" ;;
         estimate-lossless) estimate_lossless "$@" ;;
         encode) encode_video "$@" ;;
         # The help is the comment block at the top of this file (up to "set -u")
         help | --help | -h) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
-        *) die "usage: hevc-core.sh version | probe <video> | estimate-lossless [options] <video> | encode [options] [--dry-run] <video>" ;;
+        *) die "usage: hevc-core.sh version | probe <video> | check-audio <video> | estimate-lossless [options] <video> | encode [options] [--dry-run] <video>" ;;
     esac
 }
 

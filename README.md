@@ -109,9 +109,30 @@ In the window these are lists, in text mode they are questions in this order. **
 | VFR type (only after a VFR choice) | **Movie**, Screen recording | all |
 | FPS for Lossless | **Original (every frame kept)**, Max 60 / 30 / 24 (frames are only dropped, never duplicated) | 1 (Lossless) |
 | Include audio (only if the video has audio, and below 7x) | **With audio**, Without audio | all |
-| Audio | Untouched (copied, not re-encoded), **AAC, original bitrate up to 320k**, AAC 128k | 1 (all), 3 and 4 (AAC only: the audio is sped up, so it is re-encoded) |
+| Use mono? (only if left and right are the same, see below) | **Yes, mono**, No, keep stereo | 1, 3, 4 |
+| Type of audio | **Mixed or music (movies, songs, most videos)**, Human voice only (lectures, talks, podcasts, calls) | 1, 3, 4 |
+| Audio | One fixed list, always in this order: Untouched (original audio, not re-encoded), AAC original bitrate up to 320k, AAC original bitrate up to 160k, AAC 128k, AAC 96k, AAC 64k, Opus 128k, Opus 96k, Opus 64k, Opus 40k, Opus 32k, Opus 24k. Only the choices of the table below can be picked, the others are grey (same numbers in text mode). **Default = the recommended one** | 1 (all), 3 and 4 (no Untouched: the audio is sped up, so it is re-encoded) |
 
-Option 2 and the 2-pass step of option 4 always use AAC 128k, because the 180 MB math subtracts 128 kbit/s for the audio.
+| Type of audio, channels | Choices | Recommended |
+|---|---|---|
+| Mixed or music, stereo | Untouched, AAC up to 320k, AAC 128k, Opus 128k, Opus 96k | **Opus 96k** |
+| Mixed or music, mono | AAC up to 160k, AAC 128k, Opus 128k, Opus 96k, Opus 64k | **Opus 64k** |
+| Human voice, stereo | Untouched, AAC up to 320k, AAC 128k, AAC 96k, Opus 40k, Opus 32k | **Opus 40k** |
+| Human voice, mono | AAC 96k, AAC 64k, Opus 32k, Opus 24k | **Opus 32k** |
+
+Option 2 and the 2-pass step of option 4 ask nothing about the audio: **Opus 64k mono** if left and right are the same (or the video is mono), else **Opus 96k stereo**; the 180 MB math subtracts this bitrate. HEVC with Opus or AAC, mono or stereo, plays in WhatsApp.
+
+<details>
+<summary>🔊 Left/right check, mono, 5.1</summary>
+
+- The check starts in the background as soon as the video is chosen (like a media library that reads new files), so it is usually done before the audio questions. It reads the whole audio track once. The window shows "Checking if left and right are the same (whole audio track): N%" and Start waits for it (the status line says "Checking the audio (left and right the same?). Start is possible when it is done."); text mode waits at the first audio question.
+- How alike left and right are, as one number: correlation = (M² − S²) / (M² + S²), with mid M = (L+R)/2 and side S = (L−R)/2 (RMS of the whole track, FFmpeg `pan` + `astats`). Above **0.99** the side is more than 23 dB below the mid: a mono mix keeps more than 99.5 % of the sound, so "Use mono?" is asked. A mono video (1 channel) skips the question and uses the mono choices.
+- Merge library: if more than 1 % of the videos are 0.99 or less (1 in 100, 5 in 500), the check stops at once and the audio stays stereo. Otherwise mono is offered if the average is above 0.98.
+- The mix-down keeps the loudness: `aresample=ochl=mono:rematrix_maxval=1`. Plain `-ac 1` made the audio 3 dB louder (stereo to mono) and 7.7 dB louder (5.1 to stereo) with AAC in tests, so loud parts could clip.
+- 5.1 and 7.1 are mixed down to stereo (or mono), except Untouched.
+- Opus is 48 kHz only; FFmpeg resamples 44.1 kHz audio for it by itself.
+
+</details>
 
 ## 🪟 The window
 
@@ -151,7 +172,7 @@ A tab of the window only (not in text mode): one video into **AV1** in MP4, enco
 | HDR (only for HDR10/PQ or HLG video) | **Keep HDR, output 10-bit AV1**, Convert to SDR with tone mapping, output 8-bit AV1 |
 | Preset | **Medium (SVT-AV1 preset 6)**, Slow (SVT-AV1 preset 4). SVT-AV1 presets go from 0 (slowest, smallest file) to 13 (fastest); its documentation recommends 4 to 6. |
 | FPS, VFR type, Include audio | Same as Reduce quality |
-| Audio | Untouched, **AAC, original bitrate up to 320k**, AAC 128k (same rules as Reduce quality) |
+| Use mono?, Type of audio, Audio | Same as Reduce quality |
 
 The command, with the same filters (tone mapping, VFR) as a CPU encode of Reduce quality:
 
@@ -191,10 +212,10 @@ Turn a course or a series (a folder of videos, also in nested folders) into **on
 |---|---|---|
 | Reduce quality | HEVC at the chosen quality (CRF), same as Reduce quality above | GPU with CPU fallback |
 | Speed up | Video, audio, subtitles and chapters sped up by the ratio | GPU with CPU fallback |
-| Target size (2-pass) | Each output file of the chosen size in MB (default 180). Video bitrate = MB x 8000 / duration in seconds (kbit/s), minus 128 for the audio (AAC 128k) | CPU only |
-| Lossless | Every frame bit-identical to the decoded source, the audio is AAC. Only if all videos of a file have the same size, pixel shape, pixel format and SDR/HDR, and for "every frame kept" the same frame rate (otherwise the reason is shown, for example `different sizes: 1280x720 (147 videos), 1920x1080 (1 video)`). The size is estimated first, as for one video | CPU only |
+| Target size (2-pass) | Each output file of the chosen size in MB (default 180). Video bitrate = MB x 8000 / duration in seconds (kbit/s), minus the audio: Opus 64k mono if left and right are the same in the videos, else Opus 96k stereo | CPU only |
+| Lossless | Every frame bit-identical to the decoded source, the audio is re-encoded (Audio). Only if all videos of a file have the same size, pixel shape, pixel format and SDR/HDR, and for "every frame kept" the same frame rate (otherwise the reason is shown, for example `different sizes: 1280x720 (147 videos), 1920x1080 (1 video)`). The size is estimated first, as for one video | CPU only |
 
-The other options are the same as for one video (quality, preset, FPS, VFR type, audio), plus **Subtitles** (if any are found): No subtitles, Embedded in the MP4, Separate .vtt file, **Both** (default).
+The other options are the same as for one video (quality, preset, FPS, VFR type, Use mono?, Type of audio, Audio; Untouched is not offered, the audio of all videos is joined), plus **Subtitles** (if any are found): No subtitles, Embedded in the MP4, Separate .vtt file, **Both** (default).
 
 <details>
 <summary>📂 Which videos, in which order</summary>
@@ -213,7 +234,7 @@ The other options are the same as for one video (quality, preset, FPS, VFR type,
 - Folder: the folder that contains the library, or another folder (not inside the library).
 - Size and frame rate: the most common of the videos. A video with another size, rotated, or with non-square pixels is scaled to fit, with black bars. FPS "Original" with different frame rates: the most common frame rate.
 - HDR video is tone mapped to SDR (8-bit). If an output file has HDR video, the whole file is tagged BT.709 (the colours of HD SDR video; only the tags of the SDR videos change, not the pixels). Lossless keeps every pixel as it is.
-- Audio: stereo, the sample rate of the videos if they all have the same one, otherwise 48 kHz. A video without audio gets silence, so the videos after it stay in sync. "AAC, original bitrate up to 320k" uses the highest bitrate of the videos.
+- Audio: stereo, or mono if left and right are the same in the videos (see the left/right check) and mono is chosen; the sample rate of the videos if they all have the same one, otherwise 48 kHz. A video without audio gets silence, so the videos after it stay in sync. "AAC, original bitrate up to 320k / 160k" uses the highest bitrate of the videos.
 - Chapter times are in milliseconds, so a chapter starts within 1 ms of the first frame of its video.
 
 </details>
@@ -232,8 +253,8 @@ The other options are the same as for one video (quality, preset, FPS, VFR type,
 <details>
 <summary>⚙️ How a merge works, disk space, total time left</summary>
 
-1. Every video is encoded into its own part file in `<output name>.parts` next to the output (never in the system temp folder): HEVC video, and the audio as 16-bit FLAC (lossless, so the audio is encoded to AAC only once). Free space needed in the output folder: about the size of the output for the video parts, plus the FLAC audio (measured 0.33 Mbit/s, about 150 MB per hour, for spoken course videos; music needs more, at most 1.5 Mbit/s at 48 kHz).
-2. The parts are joined: the video is copied (not encoded again), the audio is encoded to AAC, the chapters and subtitles are added. Then the parts folder is deleted.
+1. Every video is encoded into its own part file in `<output name>.parts` next to the output (never in the system temp folder): HEVC video, and the audio as 16-bit FLAC (lossless, so the audio is encoded only once). Free space needed in the output folder: about the size of the output for the video parts, plus the FLAC audio (measured 0.33 Mbit/s, about 150 MB per hour, for spoken course videos; music needs more, at most 1.5 Mbit/s at 48 kHz).
+2. The parts are joined: the video is copied (not encoded again), the audio is encoded (the Audio choice), the chapters and subtitles are added. Then the parts folder is deleted.
 
 - **Total time left** (window: below the Cancel button; text mode: on every "Part N of M" line): the video seconds still to encode (2-pass counts twice; parts of an earlier run count nothing) divided by the speed measured on the parts of this run, plus the joins: their video seconds divided by the join speed of this run, for the first 10 s of joining 80x (measured on an i7-1165G7: 85x to 94x). The window shows "Total: measuring the speed..." for the first 10 s of encoding. After a switch from the GPU to the CPU the speed is measured again.
 - Cancel or Ctrl+C keeps the finished parts. Start the same merge again (same library and options) to continue: finished parts are used again, only the missing ones are encoded.
@@ -290,7 +311,7 @@ Into the output folder (text mode: the current folder), never into the system te
 <details>
 <summary>⚡ GPU (full QSV transcode)</summary>
 
-- Decoding, filters and encoding all run on the Intel GPU. Quality: `-global_quality` = CRF + 1.
+- Decoding, filters and encoding all run on the Intel GPU. Quality: `-global_quality:v` = CRF + 1 (`:v`: only the video encoder; libopus stops with a quality value).
 - Only for H.264, HEVC, MPEG-2, VP9 and AV1 video. Other video (for example MPEG-4/DivX/Xvid, WMV, ProRes) uses the CPU.
 - If the GPU encode fails (ffmpeg error, or the output has no video frames), the unfinished file is deleted and the encode runs again on the CPU (`libx265`).
 - Preset Slow: on Intel GPUs `hevc_qsv` gives exactly the same output for `slow` and `medium`, so Slow sends `-preset veryslow` to the GPU (about 30-50% more time, measured). On the CPU, `libx265` `slow` takes about 70-120% more time (measured).
@@ -326,7 +347,7 @@ Into the output folder (text mode: the current folder), never into the system te
 <details>
 <summary>📱 WhatsApp 180MB (2-pass)</summary>
 
-- Video bitrate = 1440000 / duration in seconds (kbit/s), minus 128 for the audio. Pass 1 writes only the x265 statistics files, pass 2 writes the video.
+- Video bitrate = 1440000 / duration in seconds (kbit/s), minus the audio: 64 (Opus 64k mono) or 96 (Opus 96k stereo). Pass 1 writes only the x265 statistics files, pass 2 writes the video.
 - Option 4 writes the sped-up video to `temp.mp4` in the output folder (never the system temp folder) and deletes it at the end.
 
 </details>
@@ -340,14 +361,20 @@ The basic commands behind the options (the scripts add the GPU, HDR, FPS and aud
 ffmpeg -i input.mp4 -vcodec libx265 -crf 28 -tag:v hvc1 -movflags +faststart output.mp4
 
 # Same on the Intel GPU (full QSV transcode)
-ffmpeg -hwaccel qsv -hwaccel_output_format qsv -i input.mp4 -vf "vpp_qsv=format=nv12" -vcodec hevc_qsv -global_quality 29 -tag:v hvc1 -movflags +faststart output.mp4
+ffmpeg -hwaccel qsv -hwaccel_output_format qsv -i input.mp4 -vf "vpp_qsv=format=nv12" -vcodec hevc_qsv -global_quality:v 29 -tag:v hvc1 -movflags +faststart output.mp4
 
 # Lossless
 ffmpeg -i input.mp4 -vcodec libx265 -x265-params lossless=1 -tag:v hvc1 -movflags +faststart output.mp4
 
-# 180MB in 2 passes (example: 600 s video -> 1440000 / 600 = 2400 kbit/s, minus 128 for the audio = 2272k)
-ffmpeg -y -i input.mp4 -c:v libx265 -b:v 2272k -x265-params pass=1 -an -f null NUL
-ffmpeg -i input.mp4 -c:v libx265 -b:v 2272k -x265-params pass=2 -c:a aac -b:a 128k -tag:v hvc1 -movflags +faststart output.mp4
+# 180MB in 2 passes (example: 600 s video -> 1440000 / 600 = 2400 kbit/s, minus 96 for the audio = 2304k)
+ffmpeg -y -i input.mp4 -c:v libx265 -b:v 2304k -x265-params pass=1 -an -f null NUL
+ffmpeg -i input.mp4 -c:v libx265 -b:v 2304k -x265-params pass=2 -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart output.mp4
+
+# Left/right check: RMS of mid (channel 1) and side (channel 2); side -inf or far below mid = left and right are the same
+ffmpeg -i input.mp4 -map 0:a:0 -af "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,astats=measure_perchannel=RMS_level:measure_overall=none" -f null -
+
+# Mono Opus 64k, same loudness as the stereo source
+ffmpeg -i input.mp4 -vcodec libx265 -crf 28 -c:a libopus -b:a 64k -af "aresample=ochl=mono:rematrix_maxval=1" -tag:v hvc1 -movflags +faststart output.mp4
 
 # Speed up 3x, video and audio
 ffmpeg -i input.mp4 -filter_complex "[0:v]setpts=PTS/3[v];[0:a]atempo=1.5,atempo=2[a]" -map "[v]" -map "[a]" -vcodec libx265 -crf 28 -tag:v hvc1 -movflags +faststart output.mp4

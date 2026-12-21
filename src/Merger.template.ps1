@@ -764,13 +764,14 @@ function Set-MergePartCommands {
 
 # Builds everything a merge needs before ffmpeg runs: for every output file its parts with times and commands.
 #   options: Mode ("Reduce", "SpeedUp", "TargetSize", "Lossless"), Crf, Preset, Fps (@{ Args; Filter }), Ratio,
-#            WithAudio, AacKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
+#            WithAudio, AudioArgs (ffmpeg audio options of the join), AudioKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
 #            UseGpu ($true if the Intel GPU may be used)
 #   Part duration = video duration / speed-up ratio, rounded down to microseconds; part start = sum of the durations before it.
 #   Rounded down: a frame exactly at the end of a part belongs to the next part. Rounded up, -t would keep it (tested:
 #   4.0 s at 1.5x = 2.6666... s, as 2.666667 the frame at 80/30 s was kept and had the same time as the next part's first frame).
-#   Target size: video bitrate = target MB x 8000 / duration in seconds (kbit/s), minus 128 for the AAC 128k audio
-#                (same math as the 180MB of ReduceVideoQuality.ps1: 180 x 8000 = 1440000), the same for every part
+#   Target size: video bitrate = target MB x 8000 / duration in seconds (kbit/s), minus AudioKbps for the audio
+#                (Opus 64k mono or 96k stereo, Get-SizeTargetAudio; same math as the 180MB of ReduceVideoQuality.ps1:
+#                180 x 8000 = 1440000), the same for every part
 # Returns a list of output plans; a plan has Error (text) if the output cannot be made, e.g. target size too small
 function Get-MergePlan {
     param (
@@ -828,12 +829,16 @@ function Get-MergePlan {
         }
         if ($options.Mode -eq "TargetSize") {
             $plan.VideoBitrateKbps = [math]::Floor($options.TargetMB * 8000 / $offset)
+            $audioKbps = 0
             if ($options.WithAudio) {
-                $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - 128
+                # AAC 128k (not used: Opus keeps the same quality with fewer bits, so the video gets more of the size)
+                # $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - 128
+                $audioKbps = $options.AudioKbps
+                $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - $audioKbps
             }
             if ($plan.VideoBitrateKbps -le 0) {
-                $minimumMB = [math]::Ceiling(129 * $offset / 8000)
-                $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs 128 kbit/s), at least $minimumMB MB."
+                $minimumMB = [math]::Ceiling(($audioKbps + 1) * $offset / 8000)
+                $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs $audioKbps kbit/s), at least $minimumMB MB."
             }
         }
 
@@ -859,7 +864,7 @@ function Get-MergePlan {
 # The command that joins the parts into the output file
 #   -f concat with the list file: the parts one after the other, each starting exactly at the sum of the durations before it
 #   input 1 = chapters file, inputs 2, 3 ... = merged subtitles (embedded as mov_text, the only text subtitle format of MP4)
-#   -c:v copy (the parts are already HEVC), audio encoded to AAC once
+#   -c:v copy (the parts are already HEVC), audio encoded once (options.AudioArgs: AAC or Opus, mono or stereo)
 #   -map_metadata 1: file metadata from the chapters file, which has none (-map_metadata -1 would also drop the chapter titles)
 #   -movie_timescale 1000: the chapter track of the MP4 uses the movie timescale. FFmpeg 9 chooses it from the other tracks,
 #   e.g. 48,000,000 per second, and a chapter longer than 2^31 of these units (here 44 s) does not fit: the chapter track
@@ -878,11 +883,7 @@ function Get-MergeJoinCommand {
     $codecArgs = "-c:v copy"
     if ($options.WithAudio) {
         $mapArgs += " -map 0:a"
-        if ($options.Mode -eq "TargetSize") {
-            $codecArgs += " -c:a aac -b:a 128k"
-        } else {
-            $codecArgs += " -c:a aac -b:a $($options.AacKbps)k"
-        }
+        $codecArgs += " $($options.AudioArgs)"
     }
     $subtitleArgs = ""
     for ($i = 0; $i -lt $subtitleFiles.Count; $i++) {
@@ -933,7 +934,7 @@ function Get-TotalDuration {
 
 # Lossless size estimate for a merge, with Get-LosslessVideoEstimateMB of ReduceVideoQuality.ps1 (no file is written):
 # the first, middle and last video are test-encoded (each: 3 parts of 5 s, or the whole video if it is 15 s or shorter),
-# their estimated size per second of video is used for the whole duration; plus the AAC audio. Returns the estimate in MB,
+# their estimated size per second of video is used for the whole duration; plus the audio. Returns the estimate in MB,
 # or -1 if no video could be test-encoded.
 # Videos with $ or ` in the path are not used as samples: Get-LosslessVideoEstimateMB runs ffmpeg with Invoke-Expression,
 # where these characters change the file name.
@@ -966,7 +967,7 @@ function Get-MergeLosslessEstimateMB {
     $videoMB = $sampleMB / $sampleSeconds * $totalSeconds
     $audioMB = 0
     if ($options.WithAudio) {
-        $audioMB = $options.AacKbps * $totalSeconds / 8 / 1000
+        $audioMB = $options.AudioKbps * $totalSeconds / 8 / 1000
     }
     return ($videoMB + $audioMB)
 }
@@ -1599,7 +1600,7 @@ function Get-MergeMode {
     Write-Host "1. Reduce quality (HEVC at the chosen quality, CRF)"
     Write-Host "2. Speed up (video, audio, subtitles and chapters)"
     Write-Host "3. Target size (2-pass, CPU only: each output file of the chosen size in MB)"
-    Write-Host "4. Lossless (CPU only: every frame bit-identical to the decoded source, the audio is AAC)"
+    Write-Host "4. Lossless (CPU only: every frame bit-identical to the decoded source, the audio is re-encoded)"
     Write-Host " "
     $modeOption = Read-Host "Enter your choice (default 1)"
     switch ($modeOption) {
@@ -1633,22 +1634,6 @@ function Get-MergeAudioChoice {
     Write-Host " "
     $audioOption = Read-Host "Enter your choice (default 1)"
     return ($audioOption -ne 2)
-}
-
-# Asks "Audio?" and returns the AAC bitrate in kbit/s
-function Get-MergeAacChoice {
-    param (
-        [int]$highestKbps
-    )
-    Write-Host "Audio?"
-    Write-Host "1. AAC, highest original bitrate of the videos up to 320k (recommended): ${highestKbps}k"
-    Write-Host "2. AAC 128k"
-    Write-Host " "
-    $audioOption = Read-Host "Enter your choice (default 1)"
-    if ($audioOption -eq 2) {
-        return 128
-    }
-    return $highestKbps
 }
 
 # Asks "Subtitles?" (only if subtitles were found)
@@ -1747,8 +1732,15 @@ function Start-Merger {
     $groups = Get-MergeGroups -libraryFolder $libraryFolder -videoFiles $videoFiles -perFolder $perFolder
     $allInfos = @($videoFiles | ForEach-Object { $videoInfos[$_] })
 
+    # The left/right check of the audio starts now in the background (one check for all videos with audio),
+    # so it is done (or nearly) when the audio questions come
+    $audioFiles = @($allInfos | Where-Object { $_.HasAudio } | ForEach-Object { $_.Path })
+    if ($audioFiles.Count -gt 0) {
+        $script:mergeMonoCheck = Start-MonoCheck -filenames $audioFiles
+    }
+
     # HEVC options
-    $options = @{ Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AacKbps = 128; TargetMB = 0; UseGpu = $false }
+    $options = @{ Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AudioArgs = ""; AudioKbps = 0; TargetMB = 0; UseGpu = $false }
     while ($true) {
         $options.Mode = Get-MergeMode
         if ($options.Mode -ne "Lossless") {
@@ -1797,10 +1789,22 @@ function Start-Merger {
     } else {
         $options.WithAudio = Get-MergeAudioChoice
     }
+    # The parts have 16-bit stereo FLAC audio (Get-MergePartCommands), so the join gets 2 channels
     if ($options.WithAudio -and $options.Mode -eq "TargetSize") {
-        Write-Host "Audio is AAC 128k (the target size math subtracts 128 kbit/s)."
+        $state = Wait-MonoCheck -check $script:mergeMonoCheck
+        if ($state.Text) {
+            Write-Host $state.Text
+        }
+        $audio = Get-SizeTargetAudio -filename "" -mono ($state.AllMono -or $state.SameLeftRight) -channels 2
+        Write-Host $audio.Note
+        $options.AudioArgs = $audio.Args
+        $options.AudioKbps = $audio.Kbps
     } elseif ($options.WithAudio) {
-        $options.AacKbps = Get-MergeAacChoice -highestKbps (Get-MergeAacBitrateKbps -videoInfos $allInfos)
+        $highestKbps = Get-MergeAacBitrateKbps -videoInfos $allInfos
+        Write-Host "AAC 'original bitrate' = the highest audio bitrate of the videos: $($highestKbps)k."
+        $audio = Get-AudioSettings -filename "" -monoCheck $script:mergeMonoCheck -allowUntouched $false -channels 2 -originalKbps $highestKbps
+        $options.AudioArgs = $audio.Args
+        $options.AudioKbps = $audio.Kbps
     }
 
     # Subtitles
@@ -1900,5 +1904,11 @@ function Start-Merger {
     Write-Host "DONE"
 }
 
-Start-Merger
+# The left/right check is stopped at the end if it is still running (e.g. "Without audio" was chosen)
+$script:mergeMonoCheck = $null
+try {
+    Start-Merger
+} finally {
+    Stop-MonoCheck -check $script:mergeMonoCheck
+}
 #endregion

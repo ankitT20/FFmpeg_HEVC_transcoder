@@ -216,21 +216,355 @@ function Get-AudioCodecName {
     return $codecName
 }
 
-# Returns the AAC bitrate for "AAC, original bitrate up to 320k": the original bitrate, but at most 320k
-# (if the original bitrate cannot be read, 320k is used)
-function Get-AacBitrateKbps {
+# Number of channels of the first audio track (0 if there is none), e.g. 1 = mono, 2 = stereo, 6 = 5.1
+function Get-AudioChannelCount {
     param (
         [string]$filename
     )
-    $originalKbps = Get-AudioBitrateKbps -filename $filename
-    if ($originalKbps -eq 0) {
-        Write-Host "Original audio bitrate could not be read, using AAC 320k."
-        return 320
+    $channels = ffprobe -v error -select_streams a:0 -show_entries stream=channels -of csv=p=0 "$filename" | Select-Object -First 1
+    $count = 0
+    [void][int]::TryParse([string]$channels, [ref]$count)
+    return $count
+}
+
+# The "Audio" list: one fixed list, the same texts in the same order in every mode, in the window and in Merger.ps1,
+# so every choice is always at the same place. Choices that do not fit the answers to "Use mono?" and "Type of audio?"
+# are shown disabled (grey), never removed (Get-AudioChoiceRules).
+#   Key     = the value the scripts pass around and the window saves in its settings
+#   Codec   = "copy" (not re-encoded), "aac" or "libopus" (FFmpeg encoders)
+#   Kbps    = the bitrate; 0 = the original bitrate, but at most MaxKbps
+function Get-AudioChoiceList {
+    return @(
+        @{ Key = "untouched";     Text = "Untouched (original audio, not re-encoded)"; Codec = "copy";    Kbps = 0;   MaxKbps = 0 },
+        @{ Key = "aac-up-to-320"; Text = "AAC, original bitrate up to 320k";           Codec = "aac";     Kbps = 0;   MaxKbps = 320 },
+        @{ Key = "aac-up-to-160"; Text = "AAC, original bitrate up to 160k";           Codec = "aac";     Kbps = 0;   MaxKbps = 160 },
+        @{ Key = "aac-128";       Text = "AAC 128k";                                   Codec = "aac";     Kbps = 128; MaxKbps = 0 },
+        @{ Key = "aac-96";        Text = "AAC 96k";                                    Codec = "aac";     Kbps = 96;  MaxKbps = 0 },
+        @{ Key = "aac-64";        Text = "AAC 64k";                                    Codec = "aac";     Kbps = 64;  MaxKbps = 0 },
+        @{ Key = "opus-128";      Text = "Opus 128k";                                  Codec = "libopus"; Kbps = 128; MaxKbps = 0 },
+        @{ Key = "opus-96";       Text = "Opus 96k";                                   Codec = "libopus"; Kbps = 96;  MaxKbps = 0 },
+        @{ Key = "opus-64";       Text = "Opus 64k";                                   Codec = "libopus"; Kbps = 64;  MaxKbps = 0 },
+        @{ Key = "opus-40";       Text = "Opus 40k";                                   Codec = "libopus"; Kbps = 40;  MaxKbps = 0 },
+        @{ Key = "opus-32";       Text = "Opus 32k";                                   Codec = "libopus"; Kbps = 32;  MaxKbps = 0 },
+        @{ Key = "opus-24";       Text = "Opus 24k";                                   Codec = "libopus"; Kbps = 24;  MaxKbps = 0 }
+    )
+}
+
+# Texts of "Type of audio?" (index 0 = mixed or music, 1 = human voice) and of "Use mono?" (index 0 = yes, 1 = no)
+function Get-AudioTypeTexts {
+    return @("Mixed or music (movies, songs, most videos) (recommended)", "Human voice only (lectures, talks, podcasts, calls)")
+}
+
+function Get-MonoTexts {
+    return @("Yes, mono (recommended)", "No, keep stereo")
+}
+
+# The choices of the Audio list that fit the answers, and the recommended one (the default)
+#   Mixed or music, stereo: Untouched, AAC up to 320k, AAC 128k, Opus 128k, Opus 96k (recommended)
+#   Mixed or music, mono:   AAC up to 160k, AAC 128k, Opus 128k, Opus 96k, Opus 64k (recommended)
+#   Human voice, stereo:    Untouched, AAC up to 320k, AAC 128k, AAC 96k, Opus 40k (recommended), Opus 32k
+#   Human voice, mono:      AAC 96k, AAC 64k, Opus 32k (recommended), Opus 24k
+# The voice bitrates are generous on purpose: a lecture or talk is kept for its content, so every word must stay clear.
+# Mono has one channel instead of two, so the mono lists need less bitrate for the same quality.
+# allowUntouched = $false where the audio must be re-encoded anyway (speed-up, merge)
+# Returns Enabled (the keys that can be chosen) and Recommended (a key)
+function Get-AudioChoiceRules {
+    param (
+        [bool]$mono,
+        [bool]$voice,
+        [bool]$allowUntouched
+    )
+    if ($voice -and $mono) {
+        $rules = @{ Enabled = @("aac-96", "aac-64", "opus-32", "opus-24"); Recommended = "opus-32" }
+    } elseif ($voice) {
+        $rules = @{ Enabled = @("untouched", "aac-up-to-320", "aac-128", "aac-96", "opus-40", "opus-32"); Recommended = "opus-40" }
+    } elseif ($mono) {
+        $rules = @{ Enabled = @("aac-up-to-160", "aac-128", "opus-128", "opus-96", "opus-64"); Recommended = "opus-64" }
+    } else {
+        $rules = @{ Enabled = @("untouched", "aac-up-to-320", "aac-128", "opus-128", "opus-96"); Recommended = "opus-96" }
     }
-    if ($originalKbps -lt 320) {
-        return $originalKbps
+    if (-not $allowUntouched) {
+        $rules.Enabled = @($rules.Enabled | Where-Object { $_ -ne "untouched" })
     }
-    return 320
+    return $rules
+}
+
+# ffmpeg audio options for a choice of the Audio list (Get-AudioChoiceList)
+#   mono         = $true: the audio is mixed down to 1 channel, (L+R)/2
+#   channels     = channels of the source audio (0 = read them with ffprobe); more than 2 (5.1, 7.1) are mixed down to stereo
+#                  when the audio is re-encoded, Untouched keeps them
+#   originalKbps = the bitrate for "original bitrate up to ..." (Merger.ps1: the highest of the videos), -1 = read it from the file
+#   Untouched only for audio that MP4 can hold and that plays on most devices in MP4 (aac, mp3, ac3, eac3, opus);
+#   other audio (e.g. wmav2 cannot go into MP4, flac/pcm/vorbis do not play on many devices in MP4) gets AAC up to 320k
+# The mix-down is "aresample=ochl=<layout>:rematrix_maxval=1" (FFmpeg resampler options). "-ac 1" or "-ac 2" alone keeps the
+# full mix gain for encoders that take float samples, like aac: in tests stereo to mono came out 3 dB louder and 5.1 to stereo
+# 7.7 dB louder, so loud parts would clip. rematrix_maxval=1 scales the mix so it cannot clip (stereo to mono = (L+R)/2).
+# Returns Args (e.g. -c:a libopus -b:a 64k -af "aresample=ochl=mono:rematrix_maxval=1"), Note (text for the user, or "")
+# and Kbps (the bitrate, 0 for Untouched)
+function Get-AudioArgs {
+    param (
+        [string]$filename,
+        [string]$choiceKey,
+        [bool]$mono,
+        [int]$channels = 0,
+        [int]$originalKbps = -1
+    )
+    $choiceList = Get-AudioChoiceList
+    $choice = $choiceList | Where-Object { $_.Key -eq $choiceKey } | Select-Object -First 1
+    $untouchedNote = ""
+    if ($choice.Codec -eq "copy") {
+        $audioCodec = Get-AudioCodecName -filename $filename
+        if ($audioCodec -in @("aac", "mp3", "ac3", "eac3", "opus")) {
+            return @{ Args = "-c:a copy"; Note = ""; Kbps = 0 }
+        }
+        $untouchedNote = "Untouched audio is not possible: the original audio is $audioCodec, which cannot be copied into MP4 or does not play on many devices in MP4."
+        $choice = $choiceList | Where-Object { $_.Key -eq "aac-up-to-320" }
+    }
+    $note = ""
+    $kbps = $choice.Kbps
+    if ($kbps -eq 0) {
+        if ($originalKbps -lt 0) {
+            $originalKbps = Get-AudioBitrateKbps -filename $filename
+        }
+        if ($originalKbps -eq 0) {
+            $kbps = $choice.MaxKbps
+            $note = "Original audio bitrate could not be read, using AAC ${kbps}k."
+        } else {
+            $kbps = [math]::Min($originalKbps, $choice.MaxKbps)
+        }
+    }
+    if ($untouchedNote) {
+        $note = "$untouchedNote Using AAC ${kbps}k instead."
+    }
+    $audioArgs = "-c:a $($choice.Codec) -b:a ${kbps}k"
+    if ($channels -le 0) {
+        $channels = Get-AudioChannelCount -filename $filename
+    }
+    if ($mono -and $channels -ne 1) {
+        $audioArgs += " -af ""aresample=ochl=mono:rematrix_maxval=1"""
+    } elseif ($channels -gt 2) {
+        $audioArgs += " -af ""aresample=ochl=stereo:rematrix_maxval=1"""
+    }
+    return @{ Args = $audioArgs; Note = $note; Kbps = $kbps }
+}
+
+# Audio of the 2-pass encodes to a size (the 180MB of WhatsApp and All in one, Target size of Merger.ps1): not asked,
+# Opus 64k mono if left and right are the same (or the audio is mono already), otherwise Opus 96k stereo.
+# Opus keeps the same quality as AAC with fewer bits, so more of the size is left for the video.
+# Returns Args, Note and Kbps (the size math subtracts Kbps from the total bitrate)
+function Get-SizeTargetAudio {
+    param (
+        [string]$filename,
+        [bool]$mono,
+        [int]$channels = 0
+    )
+    if ($mono) {
+        $audio = Get-AudioArgs -filename $filename -choiceKey "opus-64" -mono $true -channels $channels
+        $audio.Note = "Audio: Opus 64k mono (left and right are the same), the size math subtracts 64 kbit/s."
+    } else {
+        $audio = Get-AudioArgs -filename $filename -choiceKey "opus-96" -mono $false -channels $channels
+        $audio.Note = "Audio: Opus 96k stereo, the size math subtracts 96 kbit/s."
+    }
+    return $audio
+}
+
+# Left/right check of one file: how alike the left and right channels are, as one number for the whole audio track.
+#   correlation = (M^2 - S^2) / (M^2 + S^2), with M = mid = (L+R)/2 and S = side = (L-R)/2, from the RMS levels of the whole
+#   track (pan makes mid and side, astats measures them). 1 = left and right are the same, 0 = not related, -1 = opposite.
+#   Above 0.99 the side is more than 23 dB below the mid, so a mono mix keeps more than 99.5% of the sound energy.
+#   More than 2 channels (5.1, 7.1) are checked on the same stereo mix-down the encode makes.
+#   state = synchronized hashtable shared with the window or the text mode: FfmpegPath; Cancel (stop); ProcessId (to stop
+#   ffmpeg); DoneSeconds and TotalSeconds (progress)
+# Returns Channels (0 = no audio track) and Correlation ($null if not measured: no audio, 1 channel, cancelled or failed)
+function Get-StereoCorrelation {
+    param (
+        [string]$filename,
+        [hashtable]$state
+    )
+    $result = @{ Channels = 0; Correlation = $null }
+    $duration = 0.0
+    foreach ($line in (ffprobe -v error -select_streams a:0 -show_entries stream=channels:format=duration -of default=noprint_wrappers=1 "$filename")) {
+        if ($line -match "^channels=(\d+)") {
+            $result.Channels = [int]$matches[1]
+        } elseif ($line -match "^duration=([\d.]+)") {
+            $duration = [double]$matches[1]
+        }
+    }
+    if ($result.Channels -lt 2 -or $state.Cancel) {
+        return $result
+    }
+    $filter = "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0-0.5*c1,astats=measure_perchannel=RMS_level:measure_overall=none"
+    if ($result.Channels -gt 2) {
+        $filter = "aresample=ochl=stereo:rematrix_maxval=1,$filter"
+    }
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $state.FfmpegPath
+    $startInfo.Arguments = "-hide_banner -nostats -nostdin -progress pipe:1 -i ""$filename"" -map 0:a:0 -af ""$filter"" -f null -"
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $state.TotalSeconds = $duration
+    $state.DoneSeconds = 0.0
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    $state.ProcessId = $process.Id
+    # astats writes its result to standard error at the end, read in the background; the progress lines come on standard output
+    $errorOutput = $process.StandardError.ReadToEndAsync()
+    while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+        if ($line -match "^out_time_us=(\d+)") {
+            $state.DoneSeconds = [double]$matches[1] / 1000000
+        }
+    }
+    $process.WaitForExit()
+    $state.ProcessId = 0
+    if ($state.Cancel -or $process.ExitCode -ne 0) {
+        return $result
+    }
+    # Channel 1 = mid, channel 2 = side; "-inf" = silent
+    $levels = @([regex]::Matches($errorOutput.Result, "RMS level dB: (\S+)") | ForEach-Object { $_.Groups[1].Value })
+    if ($levels.Count -lt 2) {
+        return $result
+    }
+    if ($levels[1] -eq "-inf") {
+        $result.Correlation = 1.0
+    } elseif ($levels[0] -eq "-inf") {
+        $result.Correlation = -1.0
+    } else {
+        $sideToMid = [math]::Pow(10, ([double]$levels[1] - [double]$levels[0]) / 10)
+        $result.Correlation = (1 - $sideToMid) / (1 + $sideToMid)
+    }
+    return $result
+}
+
+# Left/right check of one video, or of all videos of a merge (only videos with audio), with these rules:
+#   1. If more than 1% of the videos have a correlation of 0.99 or less, keep stereo (1 video: if it has 0.99 or less).
+#      The check stops at the video that breaks this rule, so no time is spent on the rest.
+#   2. Otherwise the average correlation must be above 0.98.
+#   A video with 1 channel counts as 1 (it is mono already). A video that could not be measured counts as 0.99 or less.
+# The result goes into $state: SameLeftRight ($true: ask "Use mono?"), AllMono ($true: every video is mono already),
+# Text (for the user), Channels (of the first video), and Done = $true at the end
+function Invoke-MonoCheck {
+    param (
+        [string[]]$filenames,
+        [hashtable]$state
+    )
+    try {
+        $allowedBelow = [math]::Floor($filenames.Count * 0.01)
+        $below = 0
+        $monoCount = 0
+        $sum = 0.0
+        $measured = 0
+        for ($i = 0; $i -lt $filenames.Count; $i++) {
+            $state.FileNumber = $i + 1
+            $check = Get-StereoCorrelation -filename $filenames[$i] -state $state
+            if ($state.Cancel) {
+                $state.Text = "Left/right check cancelled."
+                return
+            }
+            if ($i -eq 0) {
+                $state.Channels = $check.Channels
+            }
+            $correlation = $check.Correlation
+            if ($check.Channels -eq 1) {
+                $correlation = 1.0
+                $monoCount++
+            }
+            if ($null -eq $correlation -or $correlation -le 0.99) {
+                $below++
+            }
+            if ($null -ne $correlation) {
+                $sum += $correlation
+                $measured++
+            }
+            if ($below -gt $allowedBelow) {
+                if ($filenames.Count -eq 1 -and $null -ne $correlation) {
+                    $state.Text = "Left and right are different (correlation {0:N4}), the audio stays stereo." -f $correlation
+                } elseif ($filenames.Count -eq 1) {
+                    $state.Text = "The left/right check did not work, the audio stays stereo."
+                } else {
+                    $state.Text = "Left and right are different in $below of the first $($i + 1) videos (more than 1% of $($filenames.Count)), the audio stays stereo."
+                }
+                return
+            }
+        }
+        if ($monoCount -eq $filenames.Count) {
+            $state.AllMono = $true
+            $state.Text = "The audio is mono already (1 channel), the mono choices are used."
+            return
+        }
+        $average = $sum / [math]::Max(1, $measured)
+        if ($filenames.Count -eq 1) {
+            $state.SameLeftRight = $true
+            $state.Text = "Left and right are the same (correlation {0:N4}): a mono mix keeps more than 99.5% of the sound." -f $average
+        } elseif ($average -gt 0.98) {
+            $state.SameLeftRight = $true
+            $state.Text = "Left and right are the same in {0} videos (average correlation {1:N4})." -f $filenames.Count, $average
+        } else {
+            $state.Text = "The average left/right correlation of the videos is {0:N4} (0.98 or less), the audio stays stereo." -f $average
+        }
+    } catch {
+        $state.Text = "The left/right check did not work ($($_.Exception.Message)), the audio stays stereo."
+    } finally {
+        $state.Done = $true
+    }
+}
+
+# Starts the left/right check (Invoke-MonoCheck) in the background, in its own runspace, as soon as the input is chosen,
+# so the other questions can be answered meanwhile. Returns the check: State (see Invoke-MonoCheck), PowerShell, Runspace, Handle
+function Start-MonoCheck {
+    param (
+        [string[]]$filenames
+    )
+    $state = [hashtable]::Synchronized(@{
+        Done = $false; Cancel = $false; ProcessId = 0; FfmpegPath = (Get-Command ffmpeg).Source
+        FileNumber = 0; FileCount = $filenames.Count; DoneSeconds = 0.0; TotalSeconds = 0.0
+        SameLeftRight = $false; AllMono = $false; Channels = 0; Text = ""
+    })
+    $sessionState = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($functionName in @("Get-StereoCorrelation", "Invoke-MonoCheck")) {
+        $definition = (Get-Item "function:\$functionName").Definition
+        $sessionState.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry $functionName, $definition))
+    }
+    $runspace = [runspacefactory]::CreateRunspace($sessionState)
+    $runspace.Open()
+    $powershell = [powershell]::Create()
+    $powershell.Runspace = $runspace
+    [void]$powershell.AddScript('param($filenames, $state) Invoke-MonoCheck -filenames $filenames -state $state').AddArgument($filenames).AddArgument($state)
+    return @{ State = $state; PowerShell = $powershell; Runspace = $runspace; Handle = $powershell.BeginInvoke() }
+}
+
+# Stops a running left/right check (with the ffmpeg it runs) and frees its runspace; nothing happens for $null
+function Stop-MonoCheck {
+    param (
+        $check
+    )
+    if (-not $check -or -not $check.PowerShell) {
+        return
+    }
+    $check.State.Cancel = $true
+    if ($check.State.ProcessId) {
+        # /T also stops the real ffmpeg.exe that Chocolatey's ffmpeg.exe launcher starts
+        taskkill /PID $check.State.ProcessId /T /F 2>&1 | Out-Null
+    }
+    try { $check.PowerShell.Stop() } catch {}
+    $check.PowerShell.Dispose()
+    $check.Runspace.Dispose()
+    $check.PowerShell = $null
+}
+
+# Progress of a running left/right check, e.g. "45%" or "video 3 of 120, 45%"
+function Get-MonoCheckProgressText {
+    param (
+        [hashtable]$state
+    )
+    $percent = 0
+    if ($state.TotalSeconds -gt 0) {
+        $percent = [math]::Min(100, [math]::Floor($state.DoneSeconds / $state.TotalSeconds * 100))
+    }
+    if ($state.FileCount -gt 1) {
+        return "video $($state.FileNumber) of $($state.FileCount), $percent%"
+    }
+    return "$percent%"
 }
 
 # Input options
@@ -298,6 +632,7 @@ function Get-VideoFilter {
 
 # Video encoder options, same quality and preset on GPU and CPU
 #   GPU: hevc_qsv, -global_quality = CRF + 1 (the two scales are not equal), at most 51
+#   ":v" = for the video encoder only: without it libopus gets it too and stops ("Quality-based encoding not supported")
 #        "slow" is sent as -preset veryslow: on Intel GPUs hevc_qsv runs "slow" exactly like "medium" (TargetUsage 4,
 #        same output), "veryslow" (TargetUsage 1) is the slower level that really compresses better
 #        -profile:v main10 when HDR is kept (10-bit)
@@ -320,9 +655,9 @@ function Get-VideoEncoderArgs {
         } else {
             $gpuPreset = $preset
         }
-        $gpuArgs = "-vcodec hevc_qsv -global_quality $globalQuality -preset $gpuPreset"
+        $gpuArgs = "-vcodec hevc_qsv -global_quality:v $globalQuality -preset $gpuPreset"
         if ($hdrMode -eq "keep") {
-            $gpuArgs = "-vcodec hevc_qsv -profile:v main10 -global_quality $globalQuality -preset $gpuPreset"
+            $gpuArgs = "-vcodec hevc_qsv -profile:v main10 -global_quality:v $globalQuality -preset $gpuPreset"
         }
         if ($vfr) {
             $gpuArgs += " -bf 0"
@@ -514,6 +849,11 @@ function Get-SpeedUpCommand {
     $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
 
     if ($audioArgs -ne "-an") {
+        # An output stream made by -filter_complex cannot also have -af, so the audio mix-down of $audioArgs goes after atempo
+        if ($audioArgs -match ' -af "([^"]+)"') {
+            $audioFilter += ",$($matches[1])"
+            $audioArgs = $audioArgs.Replace($matches[0], "")
+        }
         $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]$audioFilter[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
     } else {
         $command = "ffmpeg $inputArgs -filter:v `"$videoFilter`" $encoderArgs $($fps.Args) -an -tag:v hvc1 -movflags +faststart `"$outputFilename`""
@@ -571,16 +911,8 @@ $HDR_CHOICES = @(
 # Include audio (Get-AudioChoice)
 $AUDIO_INCLUDE_CHOICES = @("With audio", "Without audio")
 
-# Audio (Get-AudioCodecArgs): option 1 allows Untouched, speed-up (options 3 and 4) does not
-$AUDIO_CODEC_CHOICES_WITH_UNTOUCHED = @(
-    @{ Text = "Untouched (original audio, not re-encoded)";       Codec = "untouched" },
-    @{ Text = "AAC, original bitrate up to 320k (recommended)";   Codec = "aac-up-to-320" },
-    @{ Text = "AAC 128k";                                         Codec = "aac-128" }
-)
-$AUDIO_CODEC_CHOICES = @(
-    @{ Text = "AAC, original bitrate up to 320k (recommended)";   Codec = "aac-up-to-320" },
-    @{ Text = "AAC 128k";                                         Codec = "aac-128" }
-)
+# "Use mono?", "Type of audio?" and the Audio list come from the shared functions Get-MonoTexts, Get-AudioTypeTexts,
+# Get-AudioChoiceList and Get-AudioChoiceRules (the same texts and rules as the text mode)
 
 # AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1), see Get-Av1Command
 # Video quality: CRF 0 to 63 for SVT-AV1 (higher CRF = smaller file, lower quality), Good = 35 = the default CRF of SVT-AV1;
@@ -1367,13 +1699,14 @@ function Set-MergePartCommands {
 
 # Builds everything a merge needs before ffmpeg runs: for every output file its parts with times and commands.
 #   options: Mode ("Reduce", "SpeedUp", "TargetSize", "Lossless"), Crf, Preset, Fps (@{ Args; Filter }), Ratio,
-#            WithAudio, AacKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
+#            WithAudio, AudioArgs (ffmpeg audio options of the join), AudioKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
 #            UseGpu ($true if the Intel GPU may be used)
 #   Part duration = video duration / speed-up ratio, rounded down to microseconds; part start = sum of the durations before it.
 #   Rounded down: a frame exactly at the end of a part belongs to the next part. Rounded up, -t would keep it (tested:
 #   4.0 s at 1.5x = 2.6666... s, as 2.666667 the frame at 80/30 s was kept and had the same time as the next part's first frame).
-#   Target size: video bitrate = target MB x 8000 / duration in seconds (kbit/s), minus 128 for the AAC 128k audio
-#                (same math as the 180MB of ReduceVideoQuality.ps1: 180 x 8000 = 1440000), the same for every part
+#   Target size: video bitrate = target MB x 8000 / duration in seconds (kbit/s), minus AudioKbps for the audio
+#                (Opus 64k mono or 96k stereo, Get-SizeTargetAudio; same math as the 180MB of ReduceVideoQuality.ps1:
+#                180 x 8000 = 1440000), the same for every part
 # Returns a list of output plans; a plan has Error (text) if the output cannot be made, e.g. target size too small
 function Get-MergePlan {
     param (
@@ -1431,12 +1764,16 @@ function Get-MergePlan {
         }
         if ($options.Mode -eq "TargetSize") {
             $plan.VideoBitrateKbps = [math]::Floor($options.TargetMB * 8000 / $offset)
+            $audioKbps = 0
             if ($options.WithAudio) {
-                $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - 128
+                # AAC 128k (not used: Opus keeps the same quality with fewer bits, so the video gets more of the size)
+                # $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - 128
+                $audioKbps = $options.AudioKbps
+                $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - $audioKbps
             }
             if ($plan.VideoBitrateKbps -le 0) {
-                $minimumMB = [math]::Ceiling(129 * $offset / 8000)
-                $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs 128 kbit/s), at least $minimumMB MB."
+                $minimumMB = [math]::Ceiling(($audioKbps + 1) * $offset / 8000)
+                $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs $audioKbps kbit/s), at least $minimumMB MB."
             }
         }
 
@@ -1495,7 +1832,7 @@ function Get-HevcParameterSets {
 # The command that joins the parts into the output file
 #   -f concat with the list file: the parts one after the other, each starting exactly at the sum of the durations before it
 #   input 1 = chapters file, inputs 2, 3 ... = merged subtitles (embedded as mov_text, the only text subtitle format of MP4)
-#   -c:v copy (the parts are already HEVC), audio encoded to AAC once
+#   -c:v copy (the parts are already HEVC), audio encoded once (options.AudioArgs: AAC or Opus, mono or stereo)
 #   -map_metadata 1: file metadata from the chapters file, which has none (-map_metadata -1 would also drop the chapter titles)
 #   -movie_timescale 1000: the chapter track of the MP4 uses the movie timescale. FFmpeg 9 chooses it from the other tracks,
 #   e.g. 48,000,000 per second, and a chapter longer than 2^31 of these units (here 44 s) does not fit: the chapter track
@@ -1514,11 +1851,7 @@ function Get-MergeJoinCommand {
     $codecArgs = "-c:v copy"
     if ($options.WithAudio) {
         $mapArgs += " -map 0:a"
-        if ($options.Mode -eq "TargetSize") {
-            $codecArgs += " -c:a aac -b:a 128k"
-        } else {
-            $codecArgs += " -c:a aac -b:a $($options.AacKbps)k"
-        }
+        $codecArgs += " $($options.AudioArgs)"
     }
     $subtitleArgs = ""
     for ($i = 0; $i -lt $subtitleFiles.Count; $i++) {
@@ -1569,7 +1902,7 @@ function Get-TotalDuration {
 
 # Lossless size estimate for a merge, with Get-LosslessVideoEstimateMB of ReduceVideoQuality.ps1 (no file is written):
 # the first, middle and last video are test-encoded (each: 3 parts of 5 s, or the whole video if it is 15 s or shorter),
-# their estimated size per second of video is used for the whole duration; plus the AAC audio. Returns the estimate in MB,
+# their estimated size per second of video is used for the whole duration; plus the audio. Returns the estimate in MB,
 # or -1 if no video could be test-encoded.
 # Videos with $ or ` in the path are not used as samples: Get-LosslessVideoEstimateMB runs ffmpeg with Invoke-Expression,
 # where these characters change the file name.
@@ -1602,7 +1935,7 @@ function Get-MergeLosslessEstimateMB {
     $videoMB = $sampleMB / $sampleSeconds * $totalSeconds
     $audioMB = 0
     if ($options.WithAudio) {
-        $audioMB = $options.AacKbps * $totalSeconds / 8 / 1000
+        $audioMB = $options.AudioKbps * $totalSeconds / 8 / 1000
     }
     return ($videoMB + $audioMB)
 }
@@ -2170,37 +2503,6 @@ function Get-Av1Command {
 
 #region ===== Audio options and input video details =====
 
-# Returns the ffmpeg audio options for an "Audio" choice, same rules as Get-AudioCodecArgs in ReduceVideoQuality.ps1
-#   untouched      = -c:a copy, only for audio that MP4 can hold and that plays on most devices in MP4
-#                    (aac, mp3, ac3, eac3, opus), other audio gets "AAC, original bitrate up to 320k"
-#   aac-up-to-320  = -c:a aac -b:a <original bitrate, at most 320>k
-#   aac-128        = -c:a aac -b:a 128k
-# Returns Args and Note (a message for the log, "" if none)
-function Get-GuiAudioCodecArgs {
-    param (
-        [string]$filename,
-        [string]$codecChoice
-    )
-    if ($codecChoice -eq "aac-128") {
-        return @{ Args = "-c:a aac -b:a 128k"; Note = "" }
-    }
-    if ($codecChoice -eq "untouched") {
-        $audioCodec = Get-AudioCodecName -filename $filename
-        if ($audioCodec -in @("aac", "mp3", "ac3", "eac3", "opus")) {
-            return @{ Args = "-c:a copy"; Note = "" }
-        }
-    }
-    $note = ""
-    if ((Get-AudioBitrateKbps -filename $filename) -eq 0) {
-        $note = "Original audio bitrate could not be read, using AAC 320k."
-    }
-    $aacBitrate = Get-AacBitrateKbps -filename $filename
-    if ($codecChoice -eq "untouched") {
-        $note = "Untouched audio is not possible: the original audio is $audioCodec, which cannot be copied into MP4 or does not play on many devices in MP4. Using AAC ${aacBitrate}k instead."
-    }
-    return @{ Args = "-c:a aac -b:a ${aacBitrate}k"; Note = $note }
-}
-
 # Reads the details of the input video with ffprobe, for the info line and the options
 # Returns $null if ffprobe cannot read a video stream
 function Get-InputVideoDetails {
@@ -2390,7 +2692,7 @@ function Invoke-EncodeWithFallbackJob {
         [string]$workingDirectory
     )
     if ($useGpu) {
-        $exitCode = Invoke-FfmpegProcess -command $gpuCommand -stepText "$stepText (GPU, full QSV transcode)" -totalSeconds $totalSeconds -workingDirectory $workingDirectory
+        $exitCode = Invoke-FfmpegProcess -command $gpuCommand -stepText "$stepText (video on the GPU, full QSV transcode)" -totalSeconds $totalSeconds -workingDirectory $workingDirectory
         if ($sync.CancelRequested) {
             return $exitCode
         }
@@ -2403,7 +2705,11 @@ function Invoke-EncodeWithFallbackJob {
         }
         Remove-ScriptOutputFile -path $outputFilename
     }
-    return (Invoke-FfmpegProcess -command $cpuCommand -stepText "$stepText (CPU, full software transcode)" -totalSeconds $totalSeconds -workingDirectory $workingDirectory)
+    $cpuText = "video on the CPU, full software transcode"
+    if ($useGpu) {
+        $cpuText += ", the GPU encode failed (see the Log)"
+    }
+    return (Invoke-FfmpegProcess -command $cpuCommand -stepText "$stepText ($cpuText)" -totalSeconds $totalSeconds -workingDirectory $workingDirectory)
 }
 
 # Runs a 2-pass encode (pass 2 only if pass 1 worked)
@@ -2476,8 +2782,14 @@ function Invoke-TranscodeJob {
                     $duration = Get-VideoDuration -filename $tempFilename
                     $bitrate = [math]::Floor(1440000 / $duration)
                     if ($request.WithAudio) {
-                        $videoBitrate = [math]::Floor($bitrate - 128)
-                        $audioArgs = "-c:a aac -b:a 128k"
+                        # AAC 128k (not used: Opus keeps the same quality with fewer bits, so the video gets more of the 180MB)
+                        # $videoBitrate = [math]::Floor($bitrate - 128)
+                        # $audioArgs = "-c:a aac -b:a 128k"
+                        # Mono if mono was chosen for the speed-up (the sped-up audio is mono then)
+                        $audio = Get-SizeTargetAudio -filename $tempFilename -mono $request.Mono
+                        Write-JobLog $audio.Note
+                        $videoBitrate = [math]::Floor($bitrate - $audio.Kbps)
+                        $audioArgs = $audio.Args
                     } else {
                         $videoBitrate = $bitrate
                         $audioArgs = "-an"
@@ -2681,6 +2993,7 @@ function Invoke-MergeJob {
 $JOB_FUNCTIONS = @(
     "Get-VideoDuration", "Get-FfmpegVersionText", "ConvertTo-FullVersion", "Test-OutputHasVideo",
     "Get-LosslessVideoEstimateMB", "Get-AudioEstimateMB", "Get-AudioBitrateKbps",
+    "Get-SizeTargetAudio", "Get-AudioArgs", "Get-AudioChoiceList", "Get-AudioChannelCount", "Get-AudioCodecName",
     "Write-JobLog", "Invoke-FfmpegProcess", "Remove-ScriptOutputFile", "Invoke-EncodeWithFallbackJob",
     "Invoke-TwoPassJob", "Invoke-TranscodeJob", "Invoke-LosslessEstimateJob", "Invoke-FfmpegUpdateJob",
     # Merge Library
@@ -2891,6 +3204,8 @@ function Save-AppSettings {
             FpsIndex          = $app.FpsIndex
             LosslessFpsIndex  = $app.LosslessFpsIndex
             AudioIncludeIndex = $ui.AudioIncludeCombo.SelectedIndex
+            MonoIndex         = $app.MonoIndex
+            AudioTypeIndex    = $app.AudioTypeIndex
             AudioCodec        = $app.AudioCodec
             RatioIndex        = $ui.RatioCombo.SelectedIndex
             VfrTypeIndex      = $ui.VfrTypeCombo.SelectedIndex
@@ -2907,7 +3222,9 @@ function Save-AppSettings {
                 LosslessFpsIndex  = $app.MergeLosslessFpsIndex
                 VfrTypeIndex      = $ui.MergeVfrTypeCombo.SelectedIndex
                 AudioIncludeIndex = $app.MergeAudioIncludeIndex
-                AudioCodecIndex   = $app.MergeAudioCodecIndex
+                MonoIndex         = $app.MergeMonoIndex
+                AudioTypeIndex    = $app.MergeAudioTypeIndex
+                AudioCodec        = $app.MergeAudioCodec
                 OutputFolder      = $app.MergeOutputFolder
             }
         }
@@ -3043,6 +3360,119 @@ function Set-Visible {
         $element.Visibility = "Visible"
     } else {
         $element.Visibility = "Collapsed"
+    }
+}
+
+# Fills an Audio list with the fixed list of Get-AudioChoiceList: the choices that do not fit the answers are disabled (grey),
+# the recommended one gets " (recommended)". Selects selectedKey if it can be chosen, otherwise the recommended one.
+# Returns the key of the selected choice
+function Set-AudioComboItems {
+    param (
+        [System.Windows.Controls.ComboBox]$combo,
+        [hashtable]$rules,
+        [string]$selectedKey
+    )
+    if ($rules.Enabled -notcontains $selectedKey) {
+        $selectedKey = $rules.Recommended
+    }
+    $combo.Items.Clear()
+    $selectedIndex = 0
+    $choiceList = Get-AudioChoiceList
+    for ($i = 0; $i -lt $choiceList.Count; $i++) {
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = $choiceList[$i].Text
+        if ($choiceList[$i].Key -eq $rules.Recommended) {
+            $item.Content += " (recommended)"
+        }
+        $item.IsEnabled = ($rules.Enabled -contains $choiceList[$i].Key)
+        if ($choiceList[$i].Key -eq $selectedKey) {
+            $selectedIndex = $i
+        }
+        [void]$combo.Items.Add($item)
+    }
+    $combo.SelectedIndex = $selectedIndex
+    return $selectedKey
+}
+
+# The answers that decide the audio of a tab, from its left/right check ($null = not started, e.g. no audio):
+#   Ready      = $false while the check runs (Start waits for it); Text = progress or result of the check, for the window
+#   AskMono    = show "Use mono?" (left and right are the same)
+#   Mono       = mono already, or "Use mono?" answered yes (monoIndex 0)
+#   SameOrMono = left and right the same, or mono already (the 2-pass to a size then uses Opus 64k mono)
+#   Voice      = "Type of audio?" is human voice (audioTypeIndex 1); Channels = of the first video (0 = not known)
+function Get-AudioAnswers {
+    param (
+        $check,
+        [int]$monoIndex,
+        [int]$audioTypeIndex
+    )
+    $answers = @{ Ready = $true; AskMono = $false; Mono = $false; SameOrMono = $false; Voice = ($audioTypeIndex -eq 1); Channels = 0; Text = "" }
+    if (-not $check) {
+        return $answers
+    }
+    $state = $check.State
+    if (-not $state.Done) {
+        $answers.Ready = $false
+        $answers.Text = "Checking if left and right are the same (whole audio track): $(Get-MonoCheckProgressText -state $state). Start is possible when it is done."
+        return $answers
+    }
+    $answers.AskMono = [bool]$state.SameLeftRight
+    $answers.SameOrMono = $state.SameLeftRight -or $state.AllMono
+    $answers.Mono = $state.AllMono -or ($state.SameLeftRight -and $monoIndex -eq 0)
+    $answers.Channels = $state.Channels
+    $answers.Text = $state.Text
+    return $answers
+}
+
+# Fills the audio fields of a tab: prefix "" = the tabs with one input video, "Merge" = the Merge Library tab
+#   "Use mono?" only if the left/right check found left and right the same; "Type of audio?"; the Audio list
+#   withAudio = "With audio" is selected; sizeTarget = 2-pass to a size, the audio is not asked (Get-SizeTargetAudio)
+#   allowUntouched = $false where the audio is re-encoded anyway (speed-up, merge)
+# Returns $true while the left/right check still runs (Start waits for it)
+function Update-AudioFields {
+    param (
+        [string]$prefix,
+        [bool]$withAudio,
+        [bool]$sizeTarget,
+        [bool]$allowUntouched
+    )
+    $ui = $app.Ui
+    $answers = Get-AudioAnswers -check $app["$($prefix)MonoCheck"] -monoIndex $app["$($prefix)MonoIndex"] -audioTypeIndex $app["$($prefix)AudioTypeIndex"]
+    Set-ComboItems -combo $ui["$($prefix)MonoCombo"] -texts (Get-MonoTexts) -selectedIndex $app["$($prefix)MonoIndex"]
+    Set-Visible $ui["$($prefix)MonoField"] ($withAudio -and -not $sizeTarget -and $answers.AskMono)
+    Set-ComboItems -combo $ui["$($prefix)AudioTypeCombo"] -texts (Get-AudioTypeTexts) -selectedIndex $app["$($prefix)AudioTypeIndex"]
+    Set-Visible $ui["$($prefix)AudioTypeField"] ($withAudio -and -not $sizeTarget)
+    $rules = Get-AudioChoiceRules -mono $answers.Mono -voice $answers.Voice -allowUntouched $allowUntouched
+    # AudioCodec = the user's own choice ("" = recommended), kept as it is (also when it does not fit these answers);
+    # AudioKey = the choice shown and used now
+    $app["$($prefix)AudioKey"] = Set-AudioComboItems -combo $ui["$($prefix)AudioCodecCombo"] -rules $rules -selectedKey $app["$($prefix)AudioCodec"]
+    Set-Visible $ui["$($prefix)AudioCodecField"] ($withAudio -and -not $sizeTarget)
+    $ui["$($prefix)AudioCheckText"].Text = $answers.Text
+    Set-Visible $ui["$($prefix)AudioCheckText"] ($withAudio -and [bool]$answers.Text)
+    return ($withAudio -and -not $answers.Ready)
+}
+
+# Window timer: shows the progress of the left/right checks; when one is done, frees its runspace and updates the options
+# (the Audio choice of the user is kept; with no choice it is the recommended one of the new answers)
+function Update-MonoCheckUi {
+    foreach ($prefix in @("", "Merge")) {
+        $check = $app["$($prefix)MonoCheck"]
+        if (-not $check -or -not $check.PowerShell) {
+            continue
+        }
+        if (-not $check.State.Done) {
+            $app.Ui["$($prefix)AudioCheckText"].Text = (Get-AudioAnswers -check $check -monoIndex 0 -audioTypeIndex 0).Text
+            continue
+        }
+        try { $check.PowerShell.EndInvoke($check.Handle) | Out-Null } catch {}
+        $check.PowerShell.Dispose()
+        $check.Runspace.Dispose()
+        $check.PowerShell = $null
+        Update-OptionsUi
+        # Only the "Checking the audio" line is replaced, not a message of an encode or an error
+        if (-not $app.Job -and $app.Ui.StatusText.Text -like "Checking the audio*") {
+            $app.Ui.StatusText.Text = Get-IdleStatusText
+        }
     }
 }
 
@@ -3187,17 +3617,8 @@ function Update-OptionFields {
         $ui.AudioIncludeCombo.IsEnabled = $false
     }
     $withAudio = $hasAudio -and (-not $noAudioBySpeedUp) -and $ui.AudioIncludeCombo.SelectedIndex -eq 0
-    # Untouched only where the video is not sped up (Reduce quality and AV1)
-    $codecChoices = $AUDIO_CODEC_CHOICES
-    if ($mode -in @("Reduce", "Av1")) {
-        $codecChoices = $AUDIO_CODEC_CHOICES_WITH_UNTOUCHED
-    }
-    $codecIndex = [array]::IndexOf(@($codecChoices | ForEach-Object { $_.Codec }), $app.AudioCodec)
-    if ($codecIndex -lt 0) {
-        $codecIndex = [array]::IndexOf(@($codecChoices | ForEach-Object { $_.Codec }), "aac-up-to-320")
-    }
-    Set-ComboItems -combo $ui.AudioCodecCombo -texts ($codecChoices | ForEach-Object { $_.Text }) -selectedIndex $codecIndex
-    Set-Visible $ui.AudioCodecField ($withAudio -and $mode -ne "WhatsApp")
+    # Untouched only where the video is not sped up (Reduce quality and AV1); WhatsApp does not ask the audio
+    $app.WaitingForMonoCheck = Update-AudioFields -prefix "" -withAudio $withAudio -sizeTarget ($mode -eq "WhatsApp") -allowUntouched ($mode -in @("Reduce", "Av1"))
 
     # Notes under the options
     $notes = @()
@@ -3205,10 +3626,10 @@ function Update-OptionFields {
         $notes += $VFR_TYPE_CHOICES[$ui.VfrTypeCombo.SelectedIndex].Note
     }
     if ($mode -eq "WhatsApp" -and $withAudio) {
-        $notes += "Audio is always AAC 128k in the 180MB encode (the 180MB math subtracts 128 kbit/s)."
+        $notes += "Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate)."
     }
     if ($mode -eq "AllInOne" -and $withAudio) {
-        $notes += "If the 2-pass to 180MB is needed, its audio is always AAC 128k (the 180MB math subtracts 128 kbit/s)."
+        $notes += "If the 2-pass to 180MB is needed, its audio is Opus 64k mono if mono was chosen, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate)."
     }
     if ($lossless) {
         $notes += "Lossless keeps every pixel exactly, also the compression artifacts of the input, so the output is often larger than the input. The size is estimated before encoding."
@@ -3219,7 +3640,8 @@ function Update-OptionFields {
     $ui.OptionsNoteText.Text = ($notes -join "`n")
     Set-Visible $ui.OptionsNoteText ($notes.Count -gt 0)
 
-    $ui.EncoderText.Text = $encoder.Text
+    # The encoder line is about the video: the audio is always encoded on the CPU (light work)
+    $ui.EncoderText.Text = "Video: $($encoder.Text) Audio: CPU."
 }
 
 # Output folder and file name preview
@@ -3242,7 +3664,7 @@ function Update-OutputUi {
         $ui.OutputFileRun.Text = "-"
     }
     Set-Visible $ui.UseInputFolderButton ([bool]$app.CustomOutputFolder)
-    $ui.StartButton.IsEnabled = ([bool]$app.InputFilename -and -not $app.Job)
+    $ui.StartButton.IsEnabled = ([bool]$app.InputFilename -and -not $app.Job -and -not $app.WaitingForMonoCheck)
 }
 
 # Output folder: the folder chosen with "Change...", otherwise the folder of the input video
@@ -3265,6 +3687,8 @@ function Set-InputVideo {
     $path = $path.Trim().Trim('"')
     $app.InputFilename = ""
     $app.Input = $null
+    Stop-MonoCheck -check $app.MonoCheck
+    $app.MonoCheck = $null
     if (-not $path) {
         $ui.InputInfoText.Text = "No video selected."
         Update-OptionsUi
@@ -3298,19 +3722,24 @@ function Set-InputVideo {
     }
     $app.InputFilename = $path
     $app.Input = $details
+    # The left/right check of the audio runs in the background while the options are chosen
+    if ($details.HasAudio) {
+        $app.MonoCheck = Start-MonoCheck -filenames @($path)
+    }
     $ui.InputInfoText.Text = Format-InputVideoDetails -details $details
-    $ui.StatusText.Text = "Ready. Check the options and click Start."
     $ui.ProgressBar.Value = 0
     $ui.ProgressDetailText.Text = " "
     Set-Visible $ui.OpenFolderButton $false
     Update-OptionsUi
+    $ui.StatusText.Text = Get-IdleStatusText
 }
 #endregion
 
 
 #region ===== Start: builds the commands from the options (same as the 4 options of the text mode) =====
 
-# Returns the options as values: Crf, HdrMode, Preset, Av1Preset (AV1 tab), Fps (Args, Filter), WithAudio, AudioArgs, AudioNote, Ratio
+# Returns the options as values: Crf, HdrMode, Preset, Av1Preset (AV1 tab), Fps (Args, Filter), WithAudio, AudioArgs, AudioNote,
+# AudioKbps, Mono, Ratio
 # Returns Error (text) if an entry is not valid
 function Get-SelectedOptions {
     $ui = $app.Ui
@@ -3371,10 +3800,19 @@ function Get-SelectedOptions {
     }
     $options.AudioArgs = "-an"
     $options.AudioNote = ""
-    if ($options.WithAudio -and $mode -ne "WhatsApp") {
-        $audio = Get-GuiAudioCodecArgs -filename $app.InputFilename -codecChoice $app.AudioCodec
+    $options.AudioKbps = 0
+    $options.Mono = $false
+    if ($options.WithAudio) {
+        $answers = Get-AudioAnswers -check $app.MonoCheck -monoIndex $app.MonoIndex -audioTypeIndex $app.AudioTypeIndex
+        if ($mode -eq "WhatsApp") {
+            $audio = Get-SizeTargetAudio -filename $app.InputFilename -mono $answers.SameOrMono -channels $answers.Channels
+        } else {
+            $audio = Get-AudioArgs -filename $app.InputFilename -choiceKey $app.AudioKey -mono $answers.Mono -channels $answers.Channels
+            $options.Mono = $answers.Mono
+        }
         $options.AudioArgs = $audio.Args
-        $options.AudioNote = $audio.Note
+        $options.AudioNote = (@($answers.Text, $audio.Note) | Where-Object { $_ }) -join " "
+        $options.AudioKbps = $audio.Kbps
     }
     return $options
 }
@@ -3433,8 +3871,11 @@ function Get-TranscodeRequest {
             $pixelFormat = Get-CpuPixelFormat -hdrMode $options.HdrMode
             $bitrate = [math]::Floor(1440000 / $duration)
             if ($options.WithAudio) {
-                $videoBitrate = [math]::Floor($bitrate - 128)
-                $audioArgs = "-c:a aac -b:a 128k"
+                # AAC 128k (not used: Opus keeps the same quality with fewer bits, so the video gets more of the 180MB)
+                # $videoBitrate = [math]::Floor($bitrate - 128)
+                # $audioArgs = "-c:a aac -b:a 128k"
+                $videoBitrate = [math]::Floor($bitrate - $options.AudioKbps)
+                $audioArgs = $options.AudioArgs
             } else {
                 $videoBitrate = $bitrate
                 $audioArgs = "-an"
@@ -3467,6 +3908,7 @@ function Get-TranscodeRequest {
             $request.GpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $true -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
             $request.CpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $false -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
             $request.WithAudio = $options.WithAudio
+            $request.Mono = $options.Mono
             $request.FpsArgs = $fps.Args
             $request.PixelFormat = Get-CpuPixelFormat -hdrMode $options.HdrMode
             $request.Preset = $options.Preset
@@ -3479,7 +3921,7 @@ function Get-TranscodeRequest {
 # Start button
 function Start-Transcode {
     $ui = $app.Ui
-    if (-not $app.InputFilename) {
+    if (-not $app.InputFilename -or $app.WaitingForMonoCheck) {
         return
     }
     $options = Get-SelectedOptions
@@ -3605,6 +4047,7 @@ function Update-JobProgress {
     while ($sync.LogQueue.TryDequeue([ref]$line)) {
         Add-LogLine $line
     }
+    Update-MonoCheckUi
     if (-not $app.Job) {
         return
     }
@@ -3694,12 +4137,20 @@ function Stop-Transcode {
 #region ===== Window: Merge Library tab (same questions and rules as Merger.ps1) =====
 
 # Status line when nothing runs: what to do next in the selected tab
+# (the waiting flags are set by Update-OptionsUi, so call this after it)
 function Get-IdleStatusText {
+    $checkText = "Checking the audio (left and right the same?). Start is possible when it is done."
     if ($app.Mode -eq "Merge") {
+        if ($app.Merge -and $app.MergeWaitingForMonoCheck) {
+            return $checkText
+        }
         if ($app.Merge) {
             return "Ready. Check the options and click Start."
         }
         return "Select a library folder to start."
+    }
+    if ($app.InputFilename -and $app.WaitingForMonoCheck) {
+        return $checkText
     }
     if ($app.InputFilename) {
         return "Ready. Check the options and click Start."
@@ -3828,12 +4279,8 @@ function Update-MergeOptionFields {
         $ui.MergeAudioIncludeCombo.IsEnabled = $true
     }
     $withAudio = $anyAudio -and (-not $noAudioBySpeedUp) -and $ui.MergeAudioIncludeCombo.SelectedIndex -eq 0
-    $highestText = ""
-    if ($merge) {
-        $highestText = ": $($merge.HighestAacKbps)k"
-    }
-    Set-ComboItems -combo $ui.MergeAudioCodecCombo -texts @("AAC, highest original bitrate of the videos up to 320k (recommended)$highestText", "AAC 128k") -selectedIndex $app.MergeAudioCodecIndex
-    Set-Visible $ui.MergeAudioCodecField ($withAudio -and $mode -ne "TargetSize")
+    # No Untouched (the merge re-encodes the audio); Target size does not ask the audio
+    $app.MergeWaitingForMonoCheck = Update-AudioFields -prefix "Merge" -withAudio $withAudio -sizeTarget ($mode -eq "TargetSize") -allowUntouched $false
 
     # Notes under the options
     $notes = @()
@@ -3843,11 +4290,14 @@ function Update-MergeOptionFields {
     if ($mode -eq "TargetSize") {
         $notes += "2-pass: each output file gets the chosen size; the video bitrate is the size in MB x 8000 / duration in seconds (kbit/s)."
         if ($withAudio) {
-            $notes += "Audio is AAC 128k (the target size math subtracts 128 kbit/s)."
+            $notes += "Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the target size math subtracts the audio bitrate)."
         }
     }
+    if ($merge -and $withAudio -and $mode -ne "TargetSize") {
+        $notes += "AAC 'original bitrate' is the highest audio bitrate of the videos: $($merge.HighestAacKbps)k."
+    }
     if ($lossless) {
-        $notes += "Lossless: the video is lossless (every frame bit-identical to the decoded source), the audio is AAC. Lossless output is often larger than the input; the size is estimated before encoding."
+        $notes += "Lossless: the video is lossless (every frame bit-identical to the decoded source), the audio is re-encoded (Audio). Lossless output is often larger than the input; the size is estimated before encoding."
     }
     if ($merge) {
         $subtitleMode = $MERGE_SUBTITLE_CHOICES[$ui.MergeSubtitleCombo.SelectedIndex].Mode
@@ -3886,7 +4336,7 @@ function Update-MergeOptionFields {
     $notes += "Parts are made in '<output name>.parts' in the output folder and deleted at the end. Cancel keeps the finished parts: Start the same merge again to continue."
     $ui.MergeNoteText.Text = ($notes -join "`n")
 
-    $ui.MergeEncoderText.Text = $encoderText
+    $ui.MergeEncoderText.Text = "Video: $encoderText Audio: CPU."
 }
 
 # Output folder and file names preview of the Merge Library tab
@@ -3910,7 +4360,7 @@ function Update-MergeOutputUi {
         }
     }
     Set-Visible $ui.MergeDefaultOutputButton ([bool]$app.MergeOutputFolder)
-    $ui.StartButton.IsEnabled = ([bool]$app.Merge -and -not $app.Job)
+    $ui.StartButton.IsEnabled = ([bool]$app.Merge -and -not $app.Job -and -not $app.MergeWaitingForMonoCheck)
 }
 
 # Selects the library folder (from the text box, Browse or drag and drop) and reads it in the background
@@ -3924,6 +4374,8 @@ function Set-MergeLibrary {
     $ui = $app.Ui
     $path = $path.Trim().Trim('"')
     $app.Merge = $null
+    Stop-MonoCheck -check $app.MergeMonoCheck
+    $app.MergeMonoCheck = $null
     $app.MergeLibraryText = $path
     $ui.MergeListBox.Clear()
     Set-Visible $ui.MergeListBox $false
@@ -3992,6 +4444,11 @@ function Complete-MergeScan {
         FolderGroupCount = $folderGroups.Count
         HighestAacKbps   = Get-MergeAacBitrateKbps -videoInfos $allInfos
     }
+    # The left/right check of the audio (one check for all videos with audio) runs in the background while the options are chosen
+    $audioFiles = @($allInfos | Where-Object { $_.HasAudio } | ForEach-Object { $_.Path })
+    if ($audioFiles.Count -gt 0) {
+        $app.MergeMonoCheck = Start-MonoCheck -filenames $audioFiles
+    }
 
     $lines = @()
     for ($i = 0; $i -lt $allInfos.Count; $i++) {
@@ -4013,8 +4470,8 @@ function Complete-MergeScan {
     if ($app.Merge.FolderGroupCount -gt 1) {
         Set-ComboItems -combo $ui.MergeOutputCombo -texts @("One file for the whole library", "One file per top-level folder ($($app.Merge.FolderGroupCount) files)") -selectedIndex $app.MergeOutputIndex
     }
-    $ui.StatusText.Text = Get-IdleStatusText
     Update-OptionsUi
+    $ui.StatusText.Text = Get-IdleStatusText
 }
 
 # The merge options from the window, in the form Get-MergePlan and Invoke-MergeGroup take (same as Start-Merger builds them)
@@ -4023,7 +4480,7 @@ function Get-MergeSelectedOptions {
     $ui = $app.Ui
     $merge = $app.Merge
     $mode = Get-SelectedMergeMode
-    $options = @{ Mode = $mode; Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AacKbps = 128; TargetMB = 0; UseGpu = $false; SubtitleMode = "none"; Error = "" }
+    $options = @{ Mode = $mode; Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AudioArgs = ""; AudioKbps = 0; TargetMB = 0; UseGpu = $false; SubtitleMode = "none"; Error = "" }
 
     if ($mode -in @("Reduce", "SpeedUp")) {
         $options.UseGpu = $app.Gpu.Usable -and $app.Settings.EncoderMode -ne "Cpu"
@@ -4058,8 +4515,16 @@ function Get-MergeSelectedOptions {
 
     # MergeAudioIncludeCombo shows only "Without audio" if no video has audio or the speed up is 7x or more
     $options.WithAudio = $ui.MergeAudioIncludeCombo.IsEnabled -and $ui.MergeAudioIncludeCombo.SelectedIndex -eq 0
-    if ($options.WithAudio -and $mode -ne "TargetSize" -and $ui.MergeAudioCodecCombo.SelectedIndex -eq 0) {
-        $options.AacKbps = $merge.HighestAacKbps
+    # The parts have 16-bit stereo FLAC audio (Get-MergePartCommands), so the join gets 2 channels
+    if ($options.WithAudio) {
+        $answers = Get-AudioAnswers -check $app.MergeMonoCheck -monoIndex $app.MergeMonoIndex -audioTypeIndex $app.MergeAudioTypeIndex
+        if ($mode -eq "TargetSize") {
+            $audio = Get-SizeTargetAudio -filename "" -mono $answers.SameOrMono -channels 2
+        } else {
+            $audio = Get-AudioArgs -filename "" -choiceKey $app.MergeAudioKey -mono $answers.Mono -channels 2 -originalKbps $merge.HighestAacKbps
+        }
+        $options.AudioArgs = $audio.Args
+        $options.AudioKbps = $audio.Kbps
     }
     if ($merge.LabelCounts.Count -gt 0) {
         $options.SubtitleMode = $MERGE_SUBTITLE_CHOICES[$ui.MergeSubtitleCombo.SelectedIndex].Mode
@@ -4072,7 +4537,7 @@ function Get-MergeSelectedOptions {
 function Start-Merge {
     $ui = $app.Ui
     $merge = $app.Merge
-    if (-not $merge) {
+    if (-not $merge -or $app.MergeWaitingForMonoCheck) {
         return
     }
     $showWarning = { param($text) [System.Windows.MessageBox]::Show($app.Window, $text, "HEVC Transcoder", "OK", "Warning") | Out-Null }
@@ -4736,6 +5201,10 @@ $WINDOW_XAML = @'
                             <Trigger Property="IsSelected" Value="True">
                                 <Setter TargetName="ItemBorder" Property="Background" Value="{DynamicResource ButtonBackgroundSelectedColor}"/>
                             </Trigger>
+                            <!-- A choice that does not fit the other answers (e.g. the Audio list): grey, cannot be picked -->
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="ItemBorder" Property="Opacity" Value="0.4"/>
+                            </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
                 </Setter.Value>
@@ -5033,11 +5502,20 @@ $WINDOW_XAML = @'
                                 <TextBlock Text="Include audio" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="AudioIncludeCombo"/>
                             </StackPanel>
+                            <StackPanel Name="MonoField" Style="{StaticResource Field}">
+                                <TextBlock Text="Left and right are the same. Use mono?" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MonoCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="AudioTypeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Type of audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="AudioTypeCombo"/>
+                            </StackPanel>
                             <StackPanel Name="AudioCodecField" Style="{StaticResource Field}">
                                 <TextBlock Text="Audio" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="AudioCodecCombo"/>
                             </StackPanel>
                         </WrapPanel>
+                        <TextBlock Name="AudioCheckText" Style="{StaticResource MutedText}" Margin="2,0,0,4" Visibility="Collapsed"/>
                         <TextBlock Name="OptionsNoteText" Style="{StaticResource MutedText}" Margin="2,0,0,4"/>
 
                         <!-- Encoder that will be used -->
@@ -5162,11 +5640,20 @@ $WINDOW_XAML = @'
                                 <TextBlock Text="Include audio" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergeAudioIncludeCombo"/>
                             </StackPanel>
+                            <StackPanel Name="MergeMonoField" Style="{StaticResource Field}">
+                                <TextBlock Text="Left and right are the same. Use mono?" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeMonoCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeAudioTypeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Type of audio" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeAudioTypeCombo"/>
+                            </StackPanel>
                             <StackPanel Name="MergeAudioCodecField" Style="{StaticResource Field}">
                                 <TextBlock Text="Audio" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergeAudioCodecCombo"/>
                             </StackPanel>
                         </WrapPanel>
+                        <TextBlock Name="MergeAudioCheckText" Style="{StaticResource MutedText}" Margin="2,0,0,4" Visibility="Collapsed"/>
                         <TextBlock Name="MergeNoteText" Style="{StaticResource MutedText}" Margin="2,0,0,4"/>
 
                         <!-- Encoder that will be used -->
@@ -5312,7 +5799,14 @@ function Show-TranscoderWindow {
         FpsIndex           = 0
         LosslessFpsIndex   = 0
         AudioIncludeIndex  = 0
-        AudioCodec         = "aac-up-to-320"
+        # Audio: MonoCheck = the left/right check of the input video (Start-MonoCheck), MonoIndex = "Use mono?" (0 = yes),
+        # AudioTypeIndex = "Type of audio?" (0 = mixed or music), AudioCodec = key of the Audio list ("" = the recommended one)
+        MonoCheck          = $null
+        WaitingForMonoCheck = $false
+        MonoIndex          = 0
+        AudioTypeIndex     = 0
+        AudioCodec         = ""
+        AudioKey           = ""
         Job                = $null
         PendingRequest     = $null
         LastOutputFilename = ""
@@ -5326,7 +5820,12 @@ function Show-TranscoderWindow {
         MergeFpsIndex          = 0
         MergeLosslessFpsIndex  = 0
         MergeAudioIncludeIndex = 0
-        MergeAudioCodecIndex   = 0
+        MergeMonoCheck         = $null
+        MergeWaitingForMonoCheck = $false
+        MergeMonoIndex         = 0
+        MergeAudioTypeIndex    = 0
+        MergeAudioCodec        = ""
+        MergeAudioKey          = ""
         # Graphs of the last encode or merge (Reset-Graphs), $null before the first one
         Graph                  = $null
     }
@@ -5364,7 +5863,9 @@ function Show-TranscoderWindow {
         $app.MergeFpsIndex = Get-SavedIndex -value $mergeChoices.FpsIndex -default 0
         $app.MergeLosslessFpsIndex = Get-SavedIndex -value $mergeChoices.LosslessFpsIndex -default 0
         $app.MergeAudioIncludeIndex = Get-SavedIndex -value $mergeChoices.AudioIncludeIndex -default 0
-        $app.MergeAudioCodecIndex = Get-SavedIndex -value $mergeChoices.AudioCodecIndex -default 0
+        $app.MergeMonoIndex = Get-SavedIndex -value $mergeChoices.MonoIndex -default 0
+        $app.MergeAudioTypeIndex = Get-SavedIndex -value $mergeChoices.AudioTypeIndex -default 0
+        if ($mergeChoices.AudioCodec) { $app.MergeAudioCodec = [string]$mergeChoices.AudioCodec }
         if ($mergeChoices.TargetMB) { $ui.MergeTargetBox.Text = [string]$mergeChoices.TargetMB }
         if ($mergeChoices.OutputFolder -and (Test-Path -LiteralPath $mergeChoices.OutputFolder -PathType Container)) { $app.MergeOutputFolder = [string]$mergeChoices.OutputFolder }
     }
@@ -5383,6 +5884,8 @@ function Show-TranscoderWindow {
         if ($choices.LosslessFpsIndex -ge 0) { $app.LosslessFpsIndex = [int]$choices.LosslessFpsIndex }
         if ($choices.AudioIncludeIndex -ge 0) { $app.AudioIncludeIndex = [int]$choices.AudioIncludeIndex }
         if ($choices.AudioCodec) { $app.AudioCodec = [string]$choices.AudioCodec }
+        $app.MonoIndex = Get-SavedIndex -value $choices.MonoIndex -default 0
+        $app.AudioTypeIndex = Get-SavedIndex -value $choices.AudioTypeIndex -default 0
         if ($choices.CustomCrf) { $ui.CustomCrfBox.Text = [string]$choices.CustomCrf }
         if ($choices.OutputFolder -and (Test-Path -LiteralPath $choices.OutputFolder -PathType Container)) { $app.CustomOutputFolder = [string]$choices.OutputFolder }
         $app.QualityIndex = Get-SavedIndex -value $choices.QualityIndex -default 0
@@ -5614,7 +6117,22 @@ function Show-TranscoderWindow {
     })
     $ui.MergeAudioCodecCombo.Add_SelectionChanged({
         if (-not $app.Updating -and $app.Ui.MergeAudioCodecCombo.SelectedIndex -ge 0) {
-            $app.MergeAudioCodecIndex = $app.Ui.MergeAudioCodecCombo.SelectedIndex
+            $app.MergeAudioCodec = (Get-AudioChoiceList)[$app.Ui.MergeAudioCodecCombo.SelectedIndex].Key
+        }
+    })
+    # A new answer to "Use mono?" or "Type of audio?" selects the recommended Audio choice of the new answers
+    $ui.MergeMonoCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MergeMonoCombo.SelectedIndex -ge 0) {
+            $app.MergeMonoIndex = $app.Ui.MergeMonoCombo.SelectedIndex
+            $app.MergeAudioCodec = ""
+            Update-OptionsUi
+        }
+    })
+    $ui.MergeAudioTypeCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MergeAudioTypeCombo.SelectedIndex -ge 0) {
+            $app.MergeAudioTypeIndex = $app.Ui.MergeAudioTypeCombo.SelectedIndex
+            $app.MergeAudioCodec = ""
+            Update-OptionsUi
         }
     })
 
@@ -5657,9 +6175,22 @@ function Show-TranscoderWindow {
     $ui.VfrTypeCombo.Add_SelectionChanged({ Update-OptionsUi })
     $ui.AudioCodecCombo.Add_SelectionChanged({
         if (-not $app.Updating -and $app.Ui.AudioCodecCombo.SelectedIndex -ge 0) {
-            $choices = $AUDIO_CODEC_CHOICES
-            if ($app.Mode -in @("Reduce", "Av1")) { $choices = $AUDIO_CODEC_CHOICES_WITH_UNTOUCHED }
-            $app.AudioCodec = $choices[$app.Ui.AudioCodecCombo.SelectedIndex].Codec
+            $app.AudioCodec = (Get-AudioChoiceList)[$app.Ui.AudioCodecCombo.SelectedIndex].Key
+        }
+    })
+    # A new answer to "Use mono?" or "Type of audio?" selects the recommended Audio choice of the new answers
+    $ui.MonoCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.MonoCombo.SelectedIndex -ge 0) {
+            $app.MonoIndex = $app.Ui.MonoCombo.SelectedIndex
+            $app.AudioCodec = ""
+            Update-OptionsUi
+        }
+    })
+    $ui.AudioTypeCombo.Add_SelectionChanged({
+        if (-not $app.Updating -and $app.Ui.AudioTypeCombo.SelectedIndex -ge 0) {
+            $app.AudioTypeIndex = $app.Ui.AudioTypeCombo.SelectedIndex
+            $app.AudioCodec = ""
+            Update-OptionsUi
         }
     })
 
@@ -5709,6 +6240,8 @@ function Show-TranscoderWindow {
         }
         $timer.Stop()
         $sync.StopUsageSampler = $true
+        Stop-MonoCheck -check $app.MonoCheck
+        Stop-MonoCheck -check $app.MergeMonoCheck
         Save-AppSettings
     })
 

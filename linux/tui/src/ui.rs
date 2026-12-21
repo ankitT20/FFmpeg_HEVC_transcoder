@@ -110,7 +110,9 @@ fn is_choice(field: Field) -> bool {
 // Right side: what the chosen video is, the progress bar, speed and time left
 fn draw_side(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     let [info_area, progress_area] = Layout::vertical([Constraint::Min(4), Constraint::Length(6)]).areas(area);
-    let info = Paragraph::new(app.video_summary()).wrap(Wrap { trim: true }).block(panel(app, theme, "Video"));
+    let info = Paragraph::new(vec![Line::from(app.video_summary()), Line::from(""), Line::styled(app.audio_check_text(), Style::new().fg(theme.muted))])
+        .wrap(Wrap { trim: true })
+        .block(panel(app, theme, "Video"));
     frame.render_widget(info, info_area);
 
     let progress = &app.progress;
@@ -223,7 +225,7 @@ fn draw_popup(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
 }
 
 const HELP_TEXT: &str = "Up / Down      move between the fields
-Left / Right   change a choice
+Left / Right   change a choice (Audio: the choices that do not fit the mono and type answers are skipped)
 Enter          type in a text field (Video, Output folder, CRF value), or press Start
 b              browse for the video (Video field) or the output folder (Output folder field)
 1-5, Tab       switch tabs

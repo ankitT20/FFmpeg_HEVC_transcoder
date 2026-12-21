@@ -58,7 +58,16 @@ pub struct App {
     pub fps: usize,
     pub lossless_fps: usize,
     pub vfr_type: usize,
-    pub audio: usize,
+    // Audio: 0 = with audio, 1 = without; mono 0 = yes, 1 = no; audio_type 0 = mixed or music, 1 = human voice;
+    // audio_key = the chosen --audio key, "" = the recommended one (it changes with the answers)
+    pub include_audio: usize,
+    pub mono: usize,
+    pub audio_type: usize,
+    pub audio_key: String,
+    // The left/right check of the chosen video (check-audio), started as soon as the video is chosen
+    audio_check: Option<Job>,
+    audio_check_values: HashMap<String, String>,
+    audio_check_progress: Progress,
     pub focus: Field,
     // Some(text) while a text field is being typed in
     pub editing: Option<String>,
@@ -101,7 +110,13 @@ impl App {
             fps: settings.get_index("fps", 0).min(form::FPS_CHOICES.len() - 1),
             lossless_fps: 0,
             vfr_type: settings.get_index("vfr_type", 0).min(1),
-            audio: settings.get_index("audio", form::DEFAULT_AUDIO_INDEX).min(form::AUDIO_CHOICES.len() - 1),
+            include_audio: settings.get_index("include_audio", 0).min(1),
+            mono: settings.get_index("mono", 0).min(1),
+            audio_type: settings.get_index("audio_type", 0).min(1),
+            audio_key: settings.get("audio_key", ""),
+            audio_check: None,
+            audio_check_values: HashMap::new(),
+            audio_check_progress: Progress::default(),
             focus: Field::Input,
             editing: None,
             popup: Popup::None,
@@ -131,7 +146,10 @@ impl App {
         self.settings.set("preset", self.preset);
         self.settings.set("fps", self.fps);
         self.settings.set("vfr_type", self.vfr_type);
-        self.settings.set("audio", self.audio);
+        self.settings.set("include_audio", self.include_audio);
+        self.settings.set("mono", self.mono);
+        self.settings.set("audio_type", self.audio_type);
+        self.settings.set("audio_key", &self.audio_key);
         self.settings.save();
     }
 
@@ -173,6 +191,51 @@ impl App {
         self.video_value("audio") == "yes"
     }
 
+    fn with_audio(&self) -> bool {
+        self.video_has_audio() && self.include_audio == 0
+    }
+
+    // The check is done when it printed same_left_right (a failed check prints "no": the audio stays stereo)
+    fn audio_check_value(&self, key: &str) -> String {
+        self.audio_check_values.get(key).cloned().unwrap_or_default()
+    }
+
+    fn audio_check_done(&self) -> bool {
+        self.audio_check.is_none() && !self.audio_check_value("same_left_right").is_empty()
+    }
+
+    // (mono, voice) for the Audio rules: mono if the source is mono, or left and right are the same and "Yes, mono" is chosen
+    fn audio_answers(&self) -> (bool, bool) {
+        let mono = self.audio_check_value("all_mono") == "yes" || (self.audio_check_value("same_left_right") == "yes" && self.mono == 0);
+        (mono, self.audio_type == 1)
+    }
+
+    // The chosen Audio key if it fits the answers, else the recommended one
+    fn selected_audio_key(&self) -> &'static str {
+        let (mono, voice) = self.audio_answers();
+        let (enabled, recommended) = form::audio_rules(mono, voice);
+        enabled.iter().copied().find(|key| *key == self.audio_key).unwrap_or(recommended)
+    }
+
+    // Left / Right on Audio: the previous / next choice of the fixed list that fits the answers (the others are skipped)
+    fn turn_audio(&mut self, step: isize) {
+        let (mono, voice) = self.audio_answers();
+        let (enabled, _) = form::audio_rules(mono, voice);
+        let keys: Vec<&str> = form::AUDIO_CHOICES.iter().map(|choice| choice.1).filter(|key| enabled.contains(key)).collect();
+        let index = keys.iter().position(|key| *key == self.selected_audio_key()).unwrap_or(0);
+        self.audio_key = keys[((index as isize + step).rem_euclid(keys.len() as isize)) as usize].to_string();
+    }
+
+    // "Checking ... 45%" while the left/right check runs, its result line when it is done
+    pub fn audio_check_text(&self) -> String {
+        if self.audio_check.is_some() {
+            let progress = &self.audio_check_progress;
+            let percent = if progress.duration_us > 0 { (progress.out_time_us as f64 / progress.duration_us as f64 * 100.0).clamp(0.0, 99.0) } else { 0.0 };
+            return format!("Checking if left and right are the same (whole audio track): {:.0}%. Start is possible when it is done.", percent);
+        }
+        self.audio_check_value("text")
+    }
+
     // The fields shown now: CRF only for Custom CRF, HDR only for an HDR video (not lossless),
     // VFR type only for a VFR choice, Audio only if the video has audio
     pub fn visible_fields(&self) -> Vec<Field> {
@@ -189,6 +252,14 @@ impl App {
             fields.push(Field::VfrType);
         }
         if self.video_has_audio() {
+            fields.push(Field::IncludeAudio);
+        }
+        if self.with_audio() {
+            // "Use mono?" only when the check found left and right the same; a mono source needs no question
+            if self.audio_check_value("same_left_right") == "yes" {
+                fields.push(Field::Mono);
+            }
+            fields.push(Field::AudioType);
             fields.push(Field::Audio);
         }
         fields.push(Field::Start);
@@ -215,7 +286,15 @@ impl App {
                 if self.is_lossless() { form::LOSSLESS_FPS_CHOICES[self.lossless_fps].0.to_string() } else { form::FPS_CHOICES[self.fps].0.to_string() }
             }
             Field::VfrType => form::VFR_TYPE_CHOICES[self.vfr_type].0.to_string(),
-            Field::Audio => form::AUDIO_CHOICES[self.audio].0.to_string(),
+            Field::IncludeAudio => form::AUDIO_INCLUDE_CHOICES[self.include_audio].to_string(),
+            Field::Mono => form::MONO_CHOICES[self.mono].to_string(),
+            Field::AudioType => form::AUDIO_TYPE_CHOICES[self.audio_type].to_string(),
+            Field::Audio => {
+                let key = self.selected_audio_key();
+                let text = form::AUDIO_CHOICES.iter().find(|choice| choice.1 == key).map(|choice| choice.0).unwrap_or("");
+                let (mono, voice) = self.audio_answers();
+                if key == form::audio_rules(mono, voice).1 { format!("{} (recommended)", text) } else { text.to_string() }
+            }
             Field::Start => if self.encoding() { "[ Encoding... Esc: cancel ]".to_string() } else { "[ Start ]".to_string() },
         }
     }
@@ -347,7 +426,17 @@ impl App {
                 }
             }
             Field::VfrType => self.vfr_type = turn(self.vfr_type, 2),
-            Field::Audio => self.audio = turn(self.audio, form::AUDIO_CHOICES.len()),
+            Field::IncludeAudio => self.include_audio = turn(self.include_audio, 2),
+            // A new mono or type answer brings Audio back to the recommended choice for these answers
+            Field::Mono => {
+                self.mono = turn(self.mono, 2);
+                self.audio_key.clear();
+            }
+            Field::AudioType => {
+                self.audio_type = turn(self.audio_type, 2);
+                self.audio_key.clear();
+            }
+            Field::Audio => self.turn_audio(step),
             _ => {}
         }
     }
@@ -355,6 +444,7 @@ impl App {
     fn set_input(&mut self, path: &str) {
         self.input = path.to_string();
         self.video = None;
+        self.stop_audio_check();
         if path.is_empty() {
             return;
         }
@@ -362,8 +452,55 @@ impl App {
             Ok(values) => {
                 self.video = Some(values);
                 self.add_log(&format!("Video: {} ({})", path, self.video_summary()));
+                if self.video_has_audio() {
+                    self.start_audio_check();
+                }
             }
             Err(error) => self.add_log(&format!("Cannot use this video: {}", error)),
+        }
+    }
+
+    // The left/right check reads the whole audio track, so it starts at once in the background (like a media library
+    // scan) and is usually done before the user has gone through the other choices
+    fn start_audio_check(&mut self) {
+        match core::start(JobKind::AudioCheck, vec!["check-audio".to_string(), self.input.clone()]) {
+            Ok(job) => self.audio_check = Some(job),
+            Err(error) => self.add_log(&error),
+        }
+    }
+
+    pub fn stop_audio_check(&mut self) {
+        if let Some(job) = self.audio_check.take() {
+            core::cancel(&job);
+        }
+        self.audio_check_values.clear();
+        self.audio_check_progress = Progress::default();
+    }
+
+    fn read_audio_check_events(&mut self) {
+        let Some(job) = &self.audio_check else { return };
+        let events: Vec<CoreEvent> = job.events.try_iter().collect();
+        for event in events {
+            match event {
+                CoreEvent::Log(_) => {}
+                CoreEvent::Value(key, value) => {
+                    match key.as_str() {
+                        "duration_us" => self.audio_check_progress.duration_us = value.parse().unwrap_or(0),
+                        "out_time_us" => self.audio_check_progress.out_time_us = value.parse().unwrap_or(self.audio_check_progress.out_time_us),
+                        _ => {}
+                    }
+                    self.audio_check_values.insert(key, value);
+                }
+                CoreEvent::Finished(_) => {
+                    self.audio_check = None;
+                    if self.audio_check_value("same_left_right").is_empty() {
+                        // e.g. the core could not start ffmpeg: stereo, as for a failed check
+                        self.audio_check_values.insert("same_left_right".to_string(), "no".to_string());
+                        self.audio_check_values.insert("text".to_string(), "The left/right check did not work, the audio stays stereo.".to_string());
+                    }
+                    self.add_log(&self.audio_check_text());
+                }
+            }
         }
     }
 
@@ -486,7 +623,12 @@ impl App {
         options.extend(["--fps".to_string(), fps.to_string()]);
         options.extend(["--vfr-type".to_string(), form::VFR_TYPE_CHOICES[self.vfr_type].1.to_string()]);
         options.extend(["--hdr".to_string(), form::hdr_choices(self.codec)[self.hdr].1.to_string()]);
-        options.extend(["--audio".to_string(), form::AUDIO_CHOICES[self.audio].1.to_string()]);
+        if self.with_audio() {
+            options.extend(["--audio".to_string(), self.selected_audio_key().to_string()]);
+            options.extend(["--mono".to_string(), if self.audio_answers().0 { "yes" } else { "no" }.to_string()]);
+        } else {
+            options.extend(["--audio".to_string(), "none".to_string()]);
+        }
         if !self.output_folder.is_empty() {
             options.extend(["--output-dir".to_string(), self.output_folder.clone()]);
         }
@@ -504,6 +646,10 @@ impl App {
         }
         if let Err(error) = self.core_options() {
             self.add_log(&error);
+            return;
+        }
+        if self.with_audio() && !self.audio_check_done() {
+            self.add_log(&self.audio_check_text());
             return;
         }
         if self.is_lossless() {
@@ -541,6 +687,7 @@ impl App {
 
     // Reads everything the backend printed since the last screen update
     pub fn read_core_events(&mut self) {
+        self.read_audio_check_events();
         let Some(job) = &self.job else { return };
         let kind = job.kind;
         let events: Vec<CoreEvent> = job.events.try_iter().collect();

@@ -16,13 +16,18 @@ $MERGER_SHARED_FUNCTIONS = @(
     "Get-FfmpegVersionText", "ConvertTo-FullVersion", "Install-OrUpdateFfmpeg", "Get-IntelGpu",
     "Get-CpuPixelFormat", "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderArgs", "Test-OutputHasVideo",
     "Get-LosslessVideoEstimateMB", "Get-VideoQualityCrf", "Get-Preset", "Get-FpsSettings", "Get-LosslessFpsSettings", "Get-VfrFilter", "Get-VfrType",
-    "Get-SpeedUpRatioList", "Test-SpeedUpWithoutAudio", "Get-SpeedUpRatio", "Get-AtempoFilter"
+    "Get-SpeedUpRatioList", "Test-SpeedUpWithoutAudio", "Get-SpeedUpRatio", "Get-AtempoFilter",
+    "Get-AudioBitrateKbps", "Get-AudioCodecName", "Get-AudioChannelCount", "Get-AudioChoiceList", "Get-AudioTypeTexts", "Get-MonoTexts",
+    "Get-AudioChoiceRules", "Get-AudioArgs", "Get-SizeTargetAudio", "Get-StereoCorrelation", "Invoke-MonoCheck", "Start-MonoCheck",
+    "Stop-MonoCheck", "Get-MonoCheckProgressText", "Wait-MonoCheck", "Read-ListChoice", "Get-AudioSettings"
 )
 
 # Functions copied from ReduceVideoQuality.ps1 into HEVCTranscoderGUI.ps1
 $GUI_SHARED_FUNCTIONS = @(
     "Get-VideoDuration", "Get-FfmpegVersionText", "ConvertTo-FullVersion", "Install-OrUpdateFfmpeg", "Get-HdrType",
-    "Get-CpuPixelFormat", "Get-IntelGpu", "Get-AudioBitrateKbps", "Get-AudioCodecName", "Get-AacBitrateKbps",
+    "Get-CpuPixelFormat", "Get-IntelGpu", "Get-AudioBitrateKbps", "Get-AudioCodecName",
+    "Get-AudioChannelCount", "Get-AudioChoiceList", "Get-AudioTypeTexts", "Get-MonoTexts", "Get-AudioChoiceRules", "Get-AudioArgs",
+    "Get-SizeTargetAudio", "Get-StereoCorrelation", "Invoke-MonoCheck", "Start-MonoCheck", "Stop-MonoCheck", "Get-MonoCheckProgressText",
     "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderArgs", "Test-OutputHasVideo", "Get-ReduceQualityCommand",
     "Get-LosslessVideoEstimateMB", "Get-AudioEstimateMB", "Get-VfrFilter", "Get-SpeedUpRatioList",
     "Test-SpeedUpWithoutAudio", "Get-AtempoFilter", "Get-SpeedUpCommand"

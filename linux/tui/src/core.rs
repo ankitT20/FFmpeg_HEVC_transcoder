@@ -21,6 +21,8 @@ pub enum CoreEvent {
 pub enum JobKind {
     Estimate,
     Encode,
+    // the left/right check (check-audio), runs beside the other jobs
+    AudioCheck,
 }
 
 pub struct Job {
