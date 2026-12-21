@@ -711,7 +711,8 @@ $JOB_FUNCTIONS = @(
     "ConvertTo-VttMilliseconds", "Format-VttTime", "Write-MergeTextFile", "Write-MergeChapters", "Get-MergeJoinCommand",
     "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Remove-MergeParts", "Format-VideoCount",
     "Format-Duration", "Test-MergePartDone", "Get-MergePartWorkSeconds", "Get-MergePartWorkLeft", "New-MergeProgress",
-    "Start-MergeWork", "Complete-MergeWork", "Get-MergeSecondsLeft"
+    "Start-MergeWork", "Complete-MergeWork", "Get-MergeSecondsLeft",
+    "Get-MergePartsWithOtherHeaders", "Get-HevcColourFields", "Set-MergePartColourFields", "Repair-MergePartColourFields", "Get-MergeStaleParts"
 )
 
 # Starts background work: runs $jobFunction -request $request in a new runspace

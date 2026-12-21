@@ -63,6 +63,19 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercont
 ```
 </details>
 
+## 🐧 Linux (preview)
+
+The Linux version is a terminal app (works over SSH). Milestone 1 has the **Reduce quality** tab on the CPU, HEVC or AV1; the other tabs and the GPUs come later.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/main/linux/install.sh | bash
+```
+
+- Installs into `~/.local` without sudo, and starts the app. If no FFmpeg 9.1 or newer (with libx265, libsvtav1 and zscale) is found, it downloads the static FFmpeg 9.1 build of BtbN (linked from ffmpeg.org) into `~/.local/share/hevc-transcoder/ffmpeg`.
+- Keys: Up / Down field, Left / Right change, Enter type or start, `b` browse, Esc cancel, `t` theme, `?` help, `q` quit.
+- Without the window: `hevc-core.sh encode --quality good --codec av1 video.mp4` (all options: `hevc-core.sh --help`).
+- From a clone (needs Rust): `bash linux/install.sh` builds the app with cargo.
+
 ## 📋 Requirements
 
 | | |
@@ -225,7 +238,7 @@ The other options are the same as for one video (quality, preset, FPS, VFR type,
 - **Total time left** (window: below the Cancel button; text mode: on every "Part N of M" line): the video seconds still to encode (2-pass counts twice; parts of an earlier run count nothing) divided by the speed measured on the parts of this run, plus the joins: their video seconds divided by the join speed of this run, for the first 10 s of joining 80x (measured on an i7-1165G7: 85x to 94x). The window shows "Total: measuring the speed..." for the first 10 s of encoding. After a switch from the GPU to the CPU the speed is measured again.
 - Cancel or Ctrl+C keeps the finished parts. Start the same merge again (same library and options) to continue: finished parts are used again, only the missing ones are encoded.
 - All parts of one output file come from the same encoder (GPU or CPU): HEVC from `hevc_qsv` and `libx265` cannot be joined into one stream. If one video of a file needs the CPU (other size, rotated, non-square pixels, or a codec the GPU does not decode), the whole file is encoded on the CPU, and the reason is shown. If the GPU fails on a part, all parts of that file are encoded again on the CPU.
-- Before joining, the HEVC headers of all parts are compared; if they differ, the merge stops with a message instead of writing a broken file.
+- Before joining, the HEVC headers of all parts are compared. Parts that differ only in the colour fields (some sources have colour tags, some do not) get the colour fields of part 1 written into them (stream copy, a few seconds a part, no new encode). Parts from an earlier run with other headers (FFmpeg or GPU driver updated in between) are made again once. If the headers still differ, the merge stops with a message instead of writing a broken file.
 - A part is exactly as long as its video (rounded down to the microsecond). So the last frame before a new video can be shown shorter than one frame time (a few milliseconds), and nothing drifts over hundreds of videos.
 
 </details>

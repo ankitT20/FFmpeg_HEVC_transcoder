@@ -1505,6 +1505,132 @@ function Get-HevcParameterSets {
     return ($parameterSets -join " ")
 }
 
+# The parts whose HEVC headers (Get-HevcParameterSets) differ from those of the first part.
+function Get-MergePartsWithOtherHeaders {
+    param (
+        [object[]]$parts
+    )
+    $firstHeaders = Get-HevcParameterSets -filename $parts[0].PartPath
+    return @($parts | Where-Object { (Get-HevcParameterSets -filename $_.PartPath) -ne $firstHeaders })
+}
+
+# The colour fields of the HEVC headers of an MP4 file (VUI of the SPS, H.265 section E.2.1), as a hashtable name = value.
+# Read with the ffmpeg bitstream filter trace_headers (ffmpeg-bitstream-filters documentation), which prints every header
+# field as "[trace_headers @ ...] <bit position> <name> <bits> = <value>"; the headers of the file come before the first
+# "Packet:" line. A field the headers do not have is not in the result (H.265 writes video_format and
+# video_full_range_flag only with video_signal_type_present_flag, the three colours only with colour_description_present_flag).
+function Get-HevcColourFields {
+    param (
+        [string]$filename
+    )
+    $names = @("video_format", "video_full_range_flag", "colour_primaries", "transfer_characteristics", "matrix_coefficients")
+    $fields = @{}
+    foreach ($line in (ffmpeg -hide_banner -v info -i "$filename" -map 0:v:0 -c copy -bsf:v trace_headers -frames:v 1 -f null - 2>&1)) {
+        $text = "$line"
+        if ($text -match '^\[trace_headers @ [^\]]+\] Packet:') {
+            break
+        }
+        if ($text -match '^\[trace_headers @ [^\]]+\] +\d+ +(\w+) +[01]+ = (\d+)$') {
+            if (($names -contains $Matches[1]) -and -not $fields.ContainsKey($Matches[1])) {
+                $fields[$Matches[1]] = [int]$Matches[2]
+            }
+        }
+    }
+    return $fields
+}
+
+# Writes the part again with other colour fields in its HEVC headers: stream copy with the bitstream filter hevc_metadata
+# (ffmpeg-bitstream-filters documentation), so every frame and the audio stay exactly as they are, only the header fields change.
+# The new file replaces the part only if ffmpeg succeeded and, when $mustMatch is given, its HEVC headers are then equal to
+# $mustMatch (Get-HevcParameterSets text); otherwise the part stays as it was. Returns $true if the part was replaced.
+function Set-MergePartColourFields {
+    param (
+        [hashtable]$part,
+        [string]$bitstreamFilter,
+        [string]$mustMatch
+    )
+    $tempPath = $part.PartPath -replace '\.mp4$', '.headers.mp4'
+    ffmpeg -hide_banner -v error -y -i "$($part.PartPath)" -map 0 -c copy -bsf:v $bitstreamFilter -map_metadata -1 -tag:v hvc1 "$tempPath"
+    $replaced = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $tempPath)
+    if ($replaced -and $mustMatch) {
+        $replaced = ((Get-HevcParameterSets -filename $tempPath) -eq $mustMatch)
+    }
+    if ($replaced) {
+        Move-Item -LiteralPath $tempPath -Destination $part.PartPath -Force
+    } elseif (Test-Path -LiteralPath $tempPath) {
+        Remove-Item -LiteralPath $tempPath -Force
+    }
+    return $replaced
+}
+
+# Makes the colour fields of the HEVC headers of the parts equal to those of part 1, without encoding again
+# (a few seconds a part). Returns the parts that still have other headers than part 1 afterwards.
+# Why: libx265 and hevc_qsv copy the colour tags of the source into the headers. A source with tags (e.g. "tv, bt709")
+# gives a part with a colour description, a source without tags gives a part without one, and the join needs the same
+# headers in every part (Invoke-MergeGroup, step 2). Found on a real library: 186 videos had no colour tags
+# (GPU, hevc_qsv); the only difference was colour_description_present_flag 0 instead of 1 with colours 1 (BT.709).
+# The colour fields do not change how a picture decodes, and the joined file shows every part with the headers of part 1
+# anyway, so the viewer sees the same video as with a successful join.
+# A field part 1 does not have gets its H.265 default (section E.3.1: video_format 5, video_full_range_flag 0, colours
+# 2 = unspecified), which means the same as not having it. Then part 1 is written again with it, and all other parts too
+# (the parts that had the same headers as part 1 have no such field either).
+# differentParts: the parts with other headers than part 1 (Get-MergePartsWithOtherHeaders)
+function Repair-MergePartColourFields {
+    param (
+        [object[]]$parts,
+        [object[]]$differentParts
+    )
+    $defaults = [ordered]@{ video_format = 5; video_full_range_flag = 0; colour_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2 }
+    $firstFields = Get-HevcColourFields -filename $parts[0].PartPath
+    $settings = @()
+    foreach ($name in $defaults.Keys) {
+        $value = $defaults[$name]
+        if ($firstFields.ContainsKey($name)) {
+            $value = $firstFields[$name]
+        }
+        $settings += "$name=$value"
+    }
+    $bitstreamFilter = "hevc_metadata=" + ($settings -join ":")
+
+    $partsToWrite = $differentParts
+    if ($firstFields.Count -lt $defaults.Count) {
+        if (-not (Set-MergePartColourFields -part $parts[0] -bitstreamFilter $bitstreamFilter -mustMatch "")) {
+            return $differentParts
+        }
+        $partsToWrite = $parts[1..($parts.Count - 1)]
+    }
+    $firstHeaders = Get-HevcParameterSets -filename $parts[0].PartPath
+    $stillDifferent = @()
+    foreach ($part in $partsToWrite) {
+        if (Test-MergeCancelled) {
+            break
+        }
+        if ((Get-HevcParameterSets -filename $part.PartPath) -eq $firstHeaders) {
+            continue
+        }
+        if (-not (Set-MergePartColourFields -part $part -bitstreamFilter $bitstreamFilter -mustMatch $firstHeaders)) {
+            $stillDifferent += $part
+        }
+    }
+    return $stillDifferent
+}
+
+# Parts made in an earlier run whose HEVC headers differ from those of the first part made in this run.
+# Why: an FFmpeg or GPU driver update between two runs can change the headers the encoder writes; a part made again in
+# this run gets the headers of the current encoder. Empty if no part was made in this run (then nothing tells which
+# headers are the current ones).
+function Get-MergeStaleParts {
+    param (
+        [object[]]$parts
+    )
+    $newParts = @($parts | Where-Object { $_.MadeInThisRun })
+    if ($newParts.Count -eq 0) {
+        return @()
+    }
+    $currentHeaders = Get-HevcParameterSets -filename $newParts[0].PartPath
+    return @($parts | Where-Object { (-not $_.MadeInThisRun) -and ((Get-HevcParameterSets -filename $_.PartPath) -ne $currentHeaders) })
+}
+
 # h:mm:ss, e.g. 1:05:09; the hours go past 23, e.g. 30:00:00 for 30 hours
 function Format-Duration {
     param (
@@ -1659,12 +1785,15 @@ function Get-MergeSecondsLeft {
 
 # Makes one output file from its plan (see Get-MergePlan): parts, subtitles, chapters, join, then deletes the parts.
 # progress: the counters of the total time left (New-MergeProgress)
+# headersRedone: set when this function calls itself after making parts of an earlier run again (step 2), so that
+# happens only once
 # Returns Status ("Done", "Failed", "Cancelled"), Message, OutputFilename, SubtitleFilenames
 function Invoke-MergeGroup {
     param (
         [hashtable]$plan,
         [hashtable]$options,
-        [hashtable]$progress
+        [hashtable]$progress,
+        [switch]$headersRedone
     )
     $partsFolder = $plan.PartsFolder
     [void][System.IO.Directory]::CreateDirectory($partsFolder)
@@ -1687,7 +1816,11 @@ function Invoke-MergeGroup {
         }
         $stepText = "Part $($part.Number) of $($partCount): $($part.Title)"
         if (Test-MergePartDone -part $part) {
-            Write-MergeLog "$stepText - already made in an earlier run, used again."
+            if ($part.MadeInThisRun) {
+                Write-MergeLog "$stepText - already made, used again."
+            } else {
+                Write-MergeLog "$stepText - already made in an earlier run, used again."
+            }
             $partIndex++
             continue
         }
@@ -1757,6 +1890,7 @@ function Invoke-MergeGroup {
         }
         Rename-Item -LiteralPath $part.TempPath -NewName (Split-Path $part.PartPath -Leaf)
         Write-MergeTextFile -path $part.KeyPath -text $part.Key
+        $part.MadeInThisRun = $true
         Complete-MergeWork -progress $progress -workSeconds (Get-MergePartWorkSeconds -part $part)
         $partIndex++
     }
@@ -1764,11 +1898,40 @@ function Invoke-MergeGroup {
     # 2. HEVC headers: the join copies the video of the parts, and an MP4 file has one set of HEVC headers (VPS, SPS, PPS),
     #    the one of the first part. A part with other headers would not decode (tested: GPU and CPU parts mixed in one
     #    file give a broken picture from the first CPU part on). So all parts must have the headers of the first part.
-    $firstHeaders = Get-HevcParameterSets -filename $plan.Parts[0].PartPath
-    foreach ($part in $plan.Parts) {
-        if ((Get-HevcParameterSets -filename $part.PartPath) -ne $firstHeaders) {
-            return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other HEVC headers than part 1, joining them would give a broken video. This can happen with parts from an earlier run with another FFmpeg or GPU driver version: delete the folder $partsFolder and run the merge again." }
+    #    Repaired automatically: other colour fields (sources with and without colour tags) are rewritten without
+    #    encoding again; parts of an earlier run with other headers (FFmpeg or GPU driver update) are made again once.
+    $differentParts = @(Get-MergePartsWithOtherHeaders -parts $plan.Parts)
+    if ($differentParts.Count -gt 0) {
+        $differentCount = $differentParts.Count
+        Write-MergeLog "HEVC headers: $(Format-VideoCount -count $differentCount) with other headers than part 1, writing the colour fields of part 1 into them (no new encode)..."
+        $differentParts = @(Repair-MergePartColourFields -parts $plan.Parts -differentParts $differentParts)
+        if (Test-MergeCancelled) {
+            return @{ Status = "Cancelled"; Message = "Cancelled. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
         }
+        if ($differentParts.Count -eq 0) {
+            Write-MergeLog "HEVC headers: all $differentCount made equal to part 1 (only the colour fields differed)."
+        } else {
+            Write-MergeLog "HEVC headers: $($differentCount - $differentParts.Count) of $differentCount made equal to part 1; the other $($differentParts.Count) differ in more than the colour fields."
+        }
+    }
+    if ($differentParts.Count -gt 0 -and -not $headersRedone) {
+        $staleParts = @(Get-MergeStaleParts -parts $plan.Parts)
+        if ($staleParts.Count -gt 0) {
+            Write-MergeLog "HEVC headers: parts made in an earlier run have other headers than the parts made now (FFmpeg or GPU driver changed), making them again: $(Format-VideoCount -count $staleParts.Count)."
+            foreach ($part in $staleParts) {
+                foreach ($oldFile in @($part.PartPath, $part.KeyPath)) {
+                    if (Test-Path -LiteralPath $oldFile) {
+                        Remove-Item -LiteralPath $oldFile -Force
+                    }
+                }
+                $progress.PartWorkLeft += Get-MergePartWorkSeconds -part $part
+            }
+            return Invoke-MergeGroup -plan $plan -options $options -progress $progress -headersRedone
+        }
+    }
+    if ($differentParts.Count -gt 0) {
+        $part = $differentParts[0]
+        return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other HEVC headers than part 1 that could not be made equal automatically, joining them would give a broken video. Delete the folder $partsFolder and run the merge again." }
     }
 
     # 3. Subtitles: each label becomes one merged WebVTT file; other formats are converted to WebVTT first (ffmpeg)

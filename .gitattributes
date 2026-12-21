@@ -1,0 +1,3 @@
+# The Linux files are bash and Rust: they must keep LF line ends, also when the repo is cloned on Windows
+linux/** text=auto eol=lf
+.github/** text=auto eol=lf

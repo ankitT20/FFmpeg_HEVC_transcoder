@@ -1,0 +1,18 @@
+[package]
+name = "hevc-transcoder"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal user interface of the HEVC Transcoder for Linux (the work is done by core/hevc-core.sh)"
+license = "MIT"
+
+[dependencies]
+# ratatui: the terminal widgets (tabs, lists, gauges, popups); it brings crossterm for keys and drawing
+ratatui = "0.30"
+# libc: only to send SIGTERM to the backend when the user cancels an encode
+libc = "0.2"
+
+[profile.release]
+# One small static binary for curl | bash: optimise for size, remove debug symbols
+opt-level = "s"
+lto = true
+strip = true
