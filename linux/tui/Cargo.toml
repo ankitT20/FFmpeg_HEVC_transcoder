@@ -7,7 +7,8 @@ license = "MIT"
 
 [dependencies]
 # ratatui: the terminal widgets (tabs, lists, gauges, popups); it brings crossterm for keys and drawing
-ratatui = "0.30"
+# unstable-rendered-line-info: Paragraph::line_count, so the log knows how many rows its word-wrapped lines take
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # libc: only to send SIGTERM to the backend when the user cancels an encode
 libc = "0.2"
 

@@ -1,5 +1,5 @@
-// The choices of the "Reduce quality" tab: the same lists, texts and defaults as the Windows scripts,
-// and how each choice becomes an option of the backend (core/hevc-core.sh encode --help lists them).
+// The choices of the tabs with one video (Reduce quality, WhatsApp 180 MB, Speed up, All in one): the same lists, texts
+// and defaults as the Windows scripts, and how each choice becomes an option of the backend (core/hevc-core.sh --help).
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Codec {
@@ -38,6 +38,50 @@ pub fn quality_choices(codec: Codec) -> Vec<(&'static str, Quality)> {
             ("Custom CRF", Quality::Custom),
         ],
     }
+}
+
+// Speed up and All in one offer Good / Normal / Low only (as the Windows window)
+pub fn speed_up_quality_choices(codec: Codec) -> Vec<(&'static str, Quality)> {
+    quality_choices(codec).into_iter().filter(|choice| matches!(choice.1, Quality::Good | Quality::Normal | Quality::Low)).collect()
+}
+
+// Speed-up ratios, same list as Get-SpeedUpRatioList on Windows (the --ratio values of the backend); default 2x
+pub const RATIO_CHOICES: [&str; 21] = [
+    "1.25", "1.5", "1.75", "2", "2.25", "2.5", "2.75", "3", "3.5", "4", "4.5", "5", "5.5", "6", "6.5", "7", "8", "9", "10", "15", "20",
+];
+pub const DEFAULT_RATIO_INDEX: usize = 3;
+
+// Merge library: the questions of Merger.ps1 as lists (same order and texts as the Windows window; "Reduce quality" says
+// "the chosen quality" instead of "HEVC", because the Codec field can be AV1). (text, --mode of hevc-core.sh merge)
+pub const MERGE_MODE_CHOICES: [(&str, &str); 4] = [
+    ("Reduce quality (at the chosen quality, CRF)", "reduce"),
+    ("Speed up (video, audio, subtitles and chapters)", "speedup"),
+    ("Target size (2-pass, CPU only)", "target-size"),
+    ("Lossless (CPU only, HEVC)", "lossless"),
+];
+pub const MERGE_SUBTITLE_CHOICES: [(&str, &str); 4] = [
+    ("No subtitles", "none"),
+    ("Embedded in the MP4 (positions and voice tags are lost)", "embed"),
+    ("Separate .vtt file next to the MP4 (exact)", "separate"),
+    ("Both (recommended)", "both"),
+];
+pub const DEFAULT_MERGE_SUBTITLES: usize = 3;
+
+// From 7x the sped-up video is without audio (Test-SpeedUpWithoutAudio on Windows)
+pub fn ratio_without_audio(index: usize) -> bool {
+    RATIO_CHOICES[index].parse::<f64>().map(|ratio| ratio >= 7.0).unwrap_or(false)
+}
+
+// "2x (default)", "7x (no audio)", as the Windows list shows them
+pub fn ratio_text(index: usize) -> String {
+    let mut text = format!("{}x", RATIO_CHOICES[index]);
+    if index == DEFAULT_RATIO_INDEX {
+        text.push_str(" (default)");
+    }
+    if ratio_without_audio(index) {
+        text.push_str(" (no audio)");
+    }
+    text
 }
 
 // Highest custom CRF: x265 0-51, SVT-AV1 0-63 (ffmpeg-codecs documentation)
@@ -127,21 +171,29 @@ pub const AUDIO_CHOICES: [(&str, &str); 12] = [
 
 // The Audio choices that fit the answers, and the recommended one (same rules as Get-AudioChoiceRules on Windows).
 // The voice bitrates are generous on purpose: a lecture or talk is kept for its content, so every word must stay clear.
-pub fn audio_rules(mono: bool, voice: bool) -> (&'static [&'static str], &'static str) {
-    match (voice, mono) {
+// allow_untouched = false where the audio is re-encoded anyway (speed-up: atempo changes it)
+pub fn audio_rules(mono: bool, voice: bool, allow_untouched: bool) -> (Vec<&'static str>, &'static str) {
+    let (enabled, recommended): (&[&'static str], &'static str) = match (voice, mono) {
         (true, true) => (&["aac-96", "aac-64", "opus-32", "opus-24"], "opus-32"),
         (true, false) => (&["untouched", "aac-up-to-320", "aac-128", "aac-96", "opus-40", "opus-32"], "opus-40"),
         (false, true) => (&["aac-up-to-160", "aac-128", "opus-128", "opus-96", "opus-64"], "opus-64"),
         (false, false) => (&["untouched", "aac-up-to-320", "aac-128", "opus-128", "opus-96"], "opus-96"),
-    }
+    };
+    let enabled = enabled.iter().copied().filter(|key| allow_untouched || *key != "untouched").collect();
+    (enabled, recommended)
 }
 
 // The fields of the form, top to bottom; some are shown only when they matter (App::visible_fields)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Input,
+    // Merge library: the library folder, one file or one per top-level folder, the merge mode, the target size, subtitles
+    Library,
     Output,
+    PerFolder,
+    MergeMode,
     Codec,
+    Ratio,
     Quality,
     CustomCrf,
     Preset,
@@ -152,6 +204,8 @@ pub enum Field {
     Mono,
     AudioType,
     Audio,
+    TargetMb,
+    Subtitles,
     Start,
 }
 
@@ -159,8 +213,14 @@ impl Field {
     pub fn label(self) -> &'static str {
         match self {
             Field::Input => "Video",
+            Field::Library => "Library",
+            Field::PerFolder => "Output files",
+            Field::MergeMode => "Merge mode",
+            Field::TargetMb => "Target size MB",
+            Field::Subtitles => "Subtitles",
             Field::Output => "Output folder",
             Field::Codec => "Codec",
+            Field::Ratio => "Speed up",
             Field::Quality => "Video quality",
             Field::CustomCrf => "CRF value",
             Field::Preset => "Preset",

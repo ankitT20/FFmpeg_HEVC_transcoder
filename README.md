@@ -63,17 +63,20 @@ Set-ExecutionPolicy Bypass -Scope Process -Force; irm https://raw.githubusercont
 ```
 </details>
 
-## 🐧 Linux (preview)
+## 🐧 Linux
 
-The Linux version is a terminal app (works over SSH). Milestone 1 has the **Reduce quality** tab on the CPU, HEVC or AV1; the other tabs and the GPUs come later.
+The Linux version is a terminal app (works over SSH) with the same five tabs as the window: **Reduce quality**, **WhatsApp 180 MB**, **Speed up**, **All in one** and **Merge library**, each in HEVC or AV1. The video runs on the GPU when one works (NVIDIA NVENC, Intel QSV, AMD or Intel VAAPI; full GPU transcode, with fallback to the CPU), otherwise on the CPU.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/main/linux/install.sh | bash
 ```
 
 - Installs into `~/.local` without sudo, and starts the app. If no FFmpeg 9.1 or newer (with libx265, libsvtav1 and zscale) is found, it downloads the static FFmpeg 9.1 build of BtbN (linked from ffmpeg.org) into `~/.local/share/hevc-transcoder/ffmpeg`.
-- Keys: Up / Down field, Left / Right change, Enter type or start, `b` browse, Esc cancel, `t` theme, `?` help, `q` quit.
-- Without the window: `hevc-core.sh encode --quality good --codec av1 video.mp4` (all options: `hevc-core.sh --help`).
+- Keys: Up / Down field, Left / Right change, Enter type or start, `b` browse, Esc cancel, `t` theme, `s` settings (theme, borders, encoder: GPU when possible or CPU only), `?` help, `q` quit.
+- Mouse: click a tab or a field, click the selected field again for the next choice (right click: previous) or the file browser, one click on Start. The wheel moves in the form and the browser and scrolls the log. To select text in the terminal, hold Shift while dragging.
+- An encode goes on when the terminal closes or the SSH connection drops. Start the app again to follow it (or to see its result if it ended meanwhile).
+- GPU: tested with NVENC on a Tesla T4. NVENC with the FFmpeg 9.1 build needs NVIDIA driver 610 or newer; with an older driver the app says so and encodes on the CPU. Intel QSV, AMD / Intel VAAPI and AV1 on the GPU are untested.
+- Without the window: `hevc-core.sh encode --quality good --codec av1 video.mp4`, `hevc-core.sh encode --mode speedup --ratio 3 --gpu nvenc video.mp4`, `hevc-core.sh merge --mode target-size --target-mb 2000 ~/Videos/Course` (all options: `hevc-core.sh --help`).
 - From a clone (needs Rust): `bash linux/install.sh` builds the app with cargo.
 
 ## 📋 Requirements

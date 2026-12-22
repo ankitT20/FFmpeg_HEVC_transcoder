@@ -1,5 +1,7 @@
 # Linux port, milestone 1: bash backend + Rust TUI + installer
 
+(History. The later work, all tabs, GPU and encodes that survive a closed terminal, is in linux-full-app.md.)
+
 Milestone 1 brings the **Reduce quality** tab to Linux, on the CPU (libx265 for HEVC, libsvtav1 for AV1).
 The other tabs (WhatsApp 180 MB, Speed up, All in one, Merge library) and the GPU paths come in later milestones.
 

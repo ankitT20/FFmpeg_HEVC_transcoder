@@ -1,9 +1,12 @@
 // The state of the app and what each key does.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 
 use crate::core::{self, CoreEvent, Job, JobKind};
 use crate::form::{self, Codec, Field, Quality};
@@ -13,8 +16,19 @@ use crate::theme::{self, ThemeKind};
 
 pub const TAB_TITLES: [&str; 5] = ["Reduce quality", "WhatsApp 180 MB", "Speed up", "All in one", "Merge library"];
 
-// Text shown on the tabs that are not built yet (milestone 1 = Reduce quality only)
-pub const NOT_YET_TEXT: &str = "This tab comes in a later milestone. Milestone 1 of the Linux version has Reduce quality only.";
+// The --mode of the backend for each tab (Merge library has its own backend commands)
+const TAB_MODES: [&str; 5] = ["reduce", "whatsapp", "speedup", "allinone", "merge"];
+
+// What each tab does (the descriptions of the Windows window)
+const TAB_DESCRIPTIONS: [&str; 5] = [
+    "HEVC or AV1 at the chosen quality (CRF), or lossless (HEVC).",
+    "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode.",
+    "Speeds up video and audio by the ratio.",
+    "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB.",
+    "Merges a library (a folder with videos, also in subfolders) into one video with a chapter for every video, same as Merger.ps1 on Windows.",
+];
+
+
 
 // What a popup over the main screen shows
 pub enum Popup {
@@ -42,6 +56,19 @@ pub struct Progress {
     pub fps: String,
 }
 
+// Where the last drawn screen put its parts, so a click can be matched to a tab, field or list entry (set by ui::draw)
+//   form / popup_list = the rows inside the border; *_offset = the first list entry shown (the list scrolls)
+#[derive(Clone, Copy, Default)]
+pub struct ScreenAreas {
+    pub tabs: Rect,
+    pub form: Rect,
+    pub form_offset: usize,
+    pub log: Rect,
+    pub popup: Rect,
+    pub popup_list: Rect,
+    pub popup_offset: usize,
+}
+
 pub struct App {
     pub tab: usize,
     pub theme: ThemeKind,
@@ -58,16 +85,34 @@ pub struct App {
     pub fps: usize,
     pub lossless_fps: usize,
     pub vfr_type: usize,
+    // index in form::RATIO_CHOICES (Speed up, All in one)
+    pub ratio: usize,
     // Audio: 0 = with audio, 1 = without; mono 0 = yes, 1 = no; audio_type 0 = mixed or music, 1 = human voice;
     // audio_key = the chosen --audio key, "" = the recommended one (it changes with the answers)
     pub include_audio: usize,
     pub mono: usize,
     pub audio_type: usize,
     pub audio_key: String,
-    // The left/right check of the chosen video (check-audio), started as soon as the video is chosen
-    audio_check: Option<Job>,
-    audio_check_values: HashMap<String, String>,
-    audio_check_progress: Progress,
+    // The left/right check of the chosen video, and of all videos of the library (Merge library tab)
+    video_check: AudioCheck,
+    library_check: AudioCheck,
+    // Merge library: the folder, its merge-scan (running, then its values), and the merge choices
+    pub library: String,
+    library_scan: Option<Job>,
+    library_values: HashMap<String, String>,
+    // video= lines of merge-scan: (duration in microseconds, has audio, path in the library)
+    library_videos: Vec<(u64, bool, String)>,
+    // subtitles= lines of merge-scan: (number of videos, label)
+    library_subtitles: Vec<(String, String)>,
+    // index in form::MERGE_MODE_CHOICES; per_folder 0 = one file, 1 = one per top-level folder; subtitles: MERGE_SUBTITLE_CHOICES
+    pub merge_mode: usize,
+    pub per_folder: usize,
+    pub target_mb: String,
+    pub subtitles: usize,
+    // total time left of a running merge (merge_left_s of the backend) and when it was printed
+    merge_left: Option<(f64, Instant)>,
+    // the field whose browser is open (Video, Library or Output folder)
+    picker_field: Field,
     pub focus: Field,
     // Some(text) while a text field is being typed in
     pub editing: Option<String>,
@@ -83,10 +128,23 @@ pub struct App {
     // the key=value lines of the running job, kept until it ends (estimate sizes, output name, result)
     job_values: HashMap<String, String>,
     settings: Settings,
+    pub screen: Cell<ScreenAreas>,
+    // the log line about a job of an earlier run, shown when its replayed output has been read (core "caught_up")
+    reattach_note: Option<String>,
+    // gpu-detect (runs once at the start) and its values; encoder_mode: index in ENCODER_CHOICES (Settings)
+    gpu_job: Option<Job>,
+    gpu_values: HashMap<String, String>,
+    pub encoder_mode: usize,
 }
 
 // Border choice in Settings: Auto (Unicode if the terminal is UTF-8), Unicode, ASCII
 pub const BORDER_CHOICES: [&str; 3] = ["Auto", "Unicode", "ASCII"];
+
+// Encoder choice in Settings, as on Windows: the GPU when it can be used (with fallback to the CPU), or always the CPU
+pub const ENCODER_CHOICES: [&str; 2] = ["Auto (GPU when possible)", "CPU only"];
+
+// Video codecs the GPU path decodes (same list as hevc-core.sh and Windows)
+const GPU_DECODE_CODECS: [&str; 5] = ["h264", "hevc", "mpeg2video", "vp9", "av1"];
 
 impl App {
     pub fn new() -> App {
@@ -110,13 +168,24 @@ impl App {
             fps: settings.get_index("fps", 0).min(form::FPS_CHOICES.len() - 1),
             lossless_fps: 0,
             vfr_type: settings.get_index("vfr_type", 0).min(1),
+            ratio: settings.get_index("ratio", form::DEFAULT_RATIO_INDEX).min(form::RATIO_CHOICES.len() - 1),
             include_audio: settings.get_index("include_audio", 0).min(1),
             mono: settings.get_index("mono", 0).min(1),
             audio_type: settings.get_index("audio_type", 0).min(1),
             audio_key: settings.get("audio_key", ""),
-            audio_check: None,
-            audio_check_values: HashMap::new(),
-            audio_check_progress: Progress::default(),
+            video_check: AudioCheck::default(),
+            library_check: AudioCheck::default(),
+            library: String::new(),
+            library_scan: None,
+            library_values: HashMap::new(),
+            library_videos: Vec::new(),
+            library_subtitles: Vec::new(),
+            merge_mode: settings.get_index("merge_mode", 0).min(form::MERGE_MODE_CHOICES.len() - 1),
+            per_folder: settings.get_index("per_folder", 0).min(1),
+            target_mb: settings.get("target_mb", "180"),
+            subtitles: settings.get_index("subtitles", form::DEFAULT_MERGE_SUBTITLES).min(form::MERGE_SUBTITLE_CHOICES.len() - 1),
+            merge_left: None,
+            picker_field: Field::Input,
             focus: Field::Input,
             editing: None,
             popup: Popup::None,
@@ -128,11 +197,21 @@ impl App {
             quit_after_job: false,
             should_quit: false,
             job_values: HashMap::new(),
+            encoder_mode: settings.get_index("encoder", 0).min(ENCODER_CHOICES.len() - 1),
             settings,
+            screen: Cell::new(ScreenAreas::default()),
+            gpu_job: None,
+            gpu_values: HashMap::new(),
+            reattach_note: None,
         };
         app.apply_border_mode();
         app.add_log("WELCOME TO HEVC Transcoder output is tuned 8-bit HEVC or AV1.");
         app.add_log(&format!("Backend: {}", core::core_path().display()));
+        match core::start(JobKind::GpuDetect, vec!["gpu-detect".to_string()]) {
+            Ok(job) => app.gpu_job = Some(job),
+            Err(error) => app.add_log(&format!("GPU check did not start: {}", error)),
+        }
+        app.reattach_job();
         app
     }
 
@@ -142,10 +221,16 @@ impl App {
         self.settings.set("theme", theme);
         self.settings.set("codec", codec);
         self.settings.set("borders", self.border_mode);
+        self.settings.set("encoder", self.encoder_mode);
         self.settings.set("output_folder", &self.output_folder);
         self.settings.set("preset", self.preset);
         self.settings.set("fps", self.fps);
         self.settings.set("vfr_type", self.vfr_type);
+        self.settings.set("ratio", self.ratio);
+        self.settings.set("merge_mode", self.merge_mode);
+        self.settings.set("per_folder", self.per_folder);
+        self.settings.set("target_mb", &self.target_mb);
+        self.settings.set("subtitles", self.subtitles);
         self.settings.set("include_audio", self.include_audio);
         self.settings.set("mono", self.mono);
         self.settings.set("audio_type", self.audio_type);
@@ -175,8 +260,113 @@ impl App {
         self.job.is_some()
     }
 
+    // Lossless: the quality Lossless in Reduce quality, the merge mode Lossless in Merge library
     fn is_lossless(&self) -> bool {
-        self.quality == Quality::Lossless
+        (self.tab == 0 && self.quality == Quality::Lossless) || (self.tab == 4 && self.merge_mode_key() == "lossless")
+    }
+
+    fn is_merge(&self) -> bool {
+        self.tab == 4
+    }
+
+    // The merge modes of the codec: AV1 has no Lossless (only HEVC lossless is proven)
+    fn merge_mode_choices(&self) -> Vec<(&'static str, &'static str)> {
+        form::MERGE_MODE_CHOICES.iter().copied().filter(|choice| self.codec == Codec::Hevc || choice.1 != "lossless").collect()
+    }
+
+    // The merge mode used now (Lossless chosen and then AV1: Reduce quality; the choice stays for HEVC)
+    fn merge_mode_key(&self) -> &'static str {
+        let key = form::MERGE_MODE_CHOICES[self.merge_mode].1;
+        if self.merge_mode_choices().iter().any(|choice| choice.1 == key) { key } else { "reduce" }
+    }
+
+    // A value of merge-scan, "" if not there
+    fn library_value(&self, key: &str) -> String {
+        self.library_values.get(key).cloned().unwrap_or_default()
+    }
+
+    // The library is read (merge-scan done without error)
+    fn library_ready(&self) -> bool {
+        self.library_scan.is_none() && !self.library_value("video_count").is_empty()
+    }
+
+    // More than one top-level folder: "Output files" is asked
+    fn library_folder_groups(&self) -> usize {
+        self.library_value("folder_groups").parse().unwrap_or(0)
+    }
+
+    // Lossless problem of the chosen output files and FPS ("" = lossless possible), from merge-scan
+    fn merge_lossless_problem(&self) -> String {
+        let grouping = if self.per_folder_chosen() { "folder" } else { "one" };
+        let frames = if form::LOSSLESS_FPS_CHOICES[self.lossless_fps].1 == "original" { "every" } else { "max" };
+        self.library_value(&format!("lossless_{}_{}", grouping, frames))
+    }
+
+    fn per_folder_chosen(&self) -> bool {
+        self.library_folder_groups() > 1 && self.per_folder == 1
+    }
+
+    fn is_whatsapp(&self) -> bool {
+        self.tab == 1
+    }
+
+    // Speed up and All in one
+    fn is_speed_up(&self) -> bool {
+        self.tab == 2 || self.tab == 3
+    }
+
+    // The speed-up ratio is used: Speed up, All in one, and the merge mode Speed up
+    fn uses_ratio(&self) -> bool {
+        self.is_speed_up() || (self.is_merge() && self.merge_mode_key() == "speedup")
+    }
+
+    // From 7x the sped-up video is without audio
+    fn speed_up_without_audio(&self) -> bool {
+        self.uses_ratio() && form::ratio_without_audio(self.ratio)
+    }
+
+    // The quality used in this tab: Speed up and All in one offer Good / Normal / Low only, so Lossless or Custom CRF
+    // chosen in Reduce quality counts as Good there (the choice of Reduce quality stays); Merge library has no
+    // Lossless quality (it is a merge mode)
+    fn mode_quality(&self) -> Quality {
+        if self.is_speed_up() && !matches!(self.quality, Quality::Good | Quality::Normal | Quality::Low) {
+            return Quality::Good;
+        }
+        if self.is_merge() && self.quality == Quality::Lossless {
+            return Quality::Good;
+        }
+        self.quality
+    }
+
+    fn quality_choices(&self) -> Vec<(&'static str, Quality)> {
+        if self.is_speed_up() {
+            form::speed_up_quality_choices(self.codec)
+        } else if self.is_merge() {
+            form::quality_choices(self.codec).into_iter().filter(|choice| choice.1 != Quality::Lossless).collect()
+        } else {
+            form::quality_choices(self.codec)
+        }
+    }
+
+    // Untouched audio only where the video is not sped up (Reduce quality; WhatsApp does not ask the audio)
+    fn allow_untouched(&self) -> bool {
+        self.tab == 0
+    }
+
+    // Lines under the video info: what the tab does, and how the audio of the 180 MB tabs is chosen (as the Windows window)
+    pub fn mode_notes(&self) -> Vec<String> {
+        let mut notes = vec![TAB_DESCRIPTIONS[self.tab].to_string()];
+        if self.is_merge() {
+            notes.extend(self.merge_notes());
+            return notes;
+        }
+        if self.is_whatsapp() && self.with_audio() {
+            notes.push("Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate).".to_string());
+        }
+        if self.tab == 3 && self.with_audio() {
+            notes.push("If the 2-pass to 180MB is needed, its audio is Opus 64k mono if mono was chosen, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate).".to_string());
+        }
+        notes
     }
 
     fn video_value(&self, key: &str) -> String {
@@ -187,21 +377,30 @@ impl App {
         !self.video_value("hdr").is_empty()
     }
 
+    // Merge library: at least one video of the library has audio
     fn video_has_audio(&self) -> bool {
+        if self.is_merge() {
+            return self.library_value("any_audio") == "yes";
+        }
         self.video_value("audio") == "yes"
     }
 
     fn with_audio(&self) -> bool {
-        self.video_has_audio() && self.include_audio == 0
+        self.video_has_audio() && self.include_audio == 0 && !self.speed_up_without_audio()
     }
 
     // The check is done when it printed same_left_right (a failed check prints "no": the audio stays stereo)
     fn audio_check_value(&self, key: &str) -> String {
-        self.audio_check_values.get(key).cloned().unwrap_or_default()
+        self.check().values.get(key).cloned().unwrap_or_default()
+    }
+
+    // The left/right check of this tab: of the library in Merge library, else of the chosen video
+    fn check(&self) -> &AudioCheck {
+        if self.is_merge() { &self.library_check } else { &self.video_check }
     }
 
     fn audio_check_done(&self) -> bool {
-        self.audio_check.is_none() && !self.audio_check_value("same_left_right").is_empty()
+        self.check().job.is_none() && !self.audio_check_value("same_left_right").is_empty()
     }
 
     // (mono, voice) for the Audio rules: mono if the source is mono, or left and right are the same and "Yes, mono" is chosen
@@ -213,14 +412,14 @@ impl App {
     // The chosen Audio key if it fits the answers, else the recommended one
     fn selected_audio_key(&self) -> &'static str {
         let (mono, voice) = self.audio_answers();
-        let (enabled, recommended) = form::audio_rules(mono, voice);
-        enabled.iter().copied().find(|key| *key == self.audio_key).unwrap_or(recommended)
+        let (enabled, recommended) = form::audio_rules(mono, voice, self.allow_untouched());
+        enabled.into_iter().find(|key| *key == self.audio_key).unwrap_or(recommended)
     }
 
     // Left / Right on Audio: the previous / next choice of the fixed list that fits the answers (the others are skipped)
     fn turn_audio(&mut self, step: isize) {
         let (mono, voice) = self.audio_answers();
-        let (enabled, _) = form::audio_rules(mono, voice);
+        let (enabled, _) = form::audio_rules(mono, voice, self.allow_untouched());
         let keys: Vec<&str> = form::AUDIO_CHOICES.iter().map(|choice| choice.1).filter(|key| enabled.contains(key)).collect();
         let index = keys.iter().position(|key| *key == self.selected_audio_key()).unwrap_or(0);
         self.audio_key = keys[((index as isize + step).rem_euclid(keys.len() as isize)) as usize].to_string();
@@ -228,19 +427,24 @@ impl App {
 
     // "Checking ... 45%" while the left/right check runs, its result line when it is done
     pub fn audio_check_text(&self) -> String {
-        if self.audio_check.is_some() {
-            let progress = &self.audio_check_progress;
-            let percent = if progress.duration_us > 0 { (progress.out_time_us as f64 / progress.duration_us as f64 * 100.0).clamp(0.0, 99.0) } else { 0.0 };
-            return format!("Checking if left and right are the same (whole audio track): {:.0}%. Start is possible when it is done.", percent);
-        }
-        self.audio_check_value("text")
+        self.check().text()
     }
 
-    // The fields shown now: CRF only for Custom CRF, HDR only for an HDR video (not lossless),
-    // VFR type only for a VFR choice, Audio only if the video has audio
+    // The fields shown now: the speed-up ratio only in Speed up and All in one; no quality in WhatsApp (the 180 MB math
+    // decides the bitrate); CRF only for Custom CRF, HDR only for an HDR video (not lossless), VFR type only for a VFR
+    // choice, the audio fields only if the video has audio (WhatsApp does not ask them: Opus 64k mono or 96k stereo)
     pub fn visible_fields(&self) -> Vec<Field> {
-        let mut fields = vec![Field::Input, Field::Output, Field::Codec, Field::Quality];
-        if self.quality == Quality::Custom {
+        if self.is_merge() {
+            return self.merge_fields();
+        }
+        let mut fields = vec![Field::Input, Field::Output, Field::Codec];
+        if self.is_speed_up() {
+            fields.push(Field::Ratio);
+        }
+        if !self.is_whatsapp() {
+            fields.push(Field::Quality);
+        }
+        if self.tab == 0 && self.quality == Quality::Custom {
             fields.push(Field::CustomCrf);
         }
         fields.push(Field::Preset);
@@ -254,7 +458,7 @@ impl App {
         if self.video_has_audio() {
             fields.push(Field::IncludeAudio);
         }
-        if self.with_audio() {
+        if self.with_audio() && !self.is_whatsapp() {
             // "Use mono?" only when the check found left and right the same; a mono source needs no question
             if self.audio_check_value("same_left_right") == "yes" {
                 fields.push(Field::Mono);
@@ -266,17 +470,79 @@ impl App {
         fields
     }
 
+    // The fields of Merge library, in the order of the questions of Merger.ps1: "Output files" only if the library has more
+    // than one top-level folder; HDR is not asked (always tone mapped to 8-bit, Lossless keeps it); the audio questions only
+    // if a video has audio (Target size: Opus 64k mono or 96k stereo, not asked); Subtitles only if subtitles were found
+    fn merge_fields(&self) -> Vec<Field> {
+        let mut fields = vec![Field::Library, Field::Output];
+        if self.library_folder_groups() > 1 {
+            fields.push(Field::PerFolder);
+        }
+        fields.extend([Field::MergeMode, Field::Codec]);
+        let mode = self.merge_mode_key();
+        if mode == "speedup" {
+            fields.push(Field::Ratio);
+        }
+        if mode == "reduce" || mode == "speedup" {
+            fields.push(Field::Quality);
+            if self.quality == Quality::Custom {
+                fields.push(Field::CustomCrf);
+            }
+        }
+        if mode == "target-size" {
+            fields.push(Field::TargetMb);
+        }
+        fields.push(Field::Preset);
+        fields.push(Field::Fps);
+        if !self.is_lossless() && form::FPS_CHOICES[self.fps].1.starts_with("vfr") {
+            fields.push(Field::VfrType);
+        }
+        if self.video_has_audio() {
+            fields.push(Field::IncludeAudio);
+        }
+        if self.with_audio() && mode != "target-size" {
+            if self.audio_check_value("same_left_right") == "yes" {
+                fields.push(Field::Mono);
+            }
+            fields.push(Field::AudioType);
+            fields.push(Field::Audio);
+        }
+        if !self.library_subtitles.is_empty() {
+            fields.push(Field::Subtitles);
+        }
+        fields.push(Field::Start);
+        fields
+    }
+
     // Text shown as the value of a field
     pub fn field_value(&self, field: Field) -> String {
         match field {
+            Field::Library => {
+                if self.library.is_empty() { "(Enter: type a folder, b: browse)".to_string() } else { self.library.clone() }
+            }
+            Field::PerFolder => {
+                if self.per_folder == 1 { format!("One file per top-level folder ({} files)", self.library_folder_groups()) } else { "One file for the whole library".to_string() }
+            }
+            Field::MergeMode => self.merge_mode_choices().iter().find(|choice| choice.1 == self.merge_mode_key()).map(|choice| choice.0).unwrap_or("").to_string(),
+            Field::TargetMb => {
+                if self.target_mb.is_empty() { "(Enter: type the size of each output file in MB, e.g. 180)".to_string() } else { format!("{} (each output file)", self.target_mb) }
+            }
+            Field::Subtitles => form::MERGE_SUBTITLE_CHOICES[self.subtitles].0.to_string(),
             Field::Input => {
                 if self.input.is_empty() { "(Enter: type a path, b: browse)".to_string() } else { self.input.clone() }
             }
             Field::Output => {
-                if self.output_folder.is_empty() { "Same folder as the video (Enter: type, b: browse)".to_string() } else { self.output_folder.clone() }
+                if !self.output_folder.is_empty() {
+                    self.output_folder.clone()
+                } else if self.is_merge() {
+                    "The folder that contains the library (Enter: type, b: browse)".to_string()
+                } else {
+                    "Same folder as the video (Enter: type, b: browse)".to_string()
+                }
             }
             Field::Codec => form::CODEC_CHOICES.iter().find(|choice| choice.1 == self.codec).map(|choice| choice.0).unwrap_or("").to_string(),
-            Field::Quality => form::quality_choices(self.codec).iter().find(|choice| choice.1 == self.quality).map(|choice| choice.0).unwrap_or("").to_string(),
+            Field::Ratio => form::ratio_text(self.ratio),
+            Field::Quality => self.quality_choices().iter().find(|choice| choice.1 == self.mode_quality()).map(|choice| choice.0).unwrap_or("").to_string(),
             Field::CustomCrf => {
                 if self.custom_crf.is_empty() { format!("(Enter: type 1 to {}, higher value means more compression)", form::max_crf(self.codec)) } else { self.custom_crf.clone() }
             }
@@ -286,17 +552,107 @@ impl App {
                 if self.is_lossless() { form::LOSSLESS_FPS_CHOICES[self.lossless_fps].0.to_string() } else { form::FPS_CHOICES[self.fps].0.to_string() }
             }
             Field::VfrType => form::VFR_TYPE_CHOICES[self.vfr_type].0.to_string(),
-            Field::IncludeAudio => form::AUDIO_INCLUDE_CHOICES[self.include_audio].to_string(),
+            Field::IncludeAudio => {
+                if self.speed_up_without_audio() { "Without audio (speed up 7x and more is without audio)".to_string() } else { form::AUDIO_INCLUDE_CHOICES[self.include_audio].to_string() }
+            }
             Field::Mono => form::MONO_CHOICES[self.mono].to_string(),
             Field::AudioType => form::AUDIO_TYPE_CHOICES[self.audio_type].to_string(),
             Field::Audio => {
                 let key = self.selected_audio_key();
                 let text = form::AUDIO_CHOICES.iter().find(|choice| choice.1 == key).map(|choice| choice.0).unwrap_or("");
                 let (mono, voice) = self.audio_answers();
-                if key == form::audio_rules(mono, voice).1 { format!("{} (recommended)", text) } else { text.to_string() }
+                if key == form::audio_rules(mono, voice, self.allow_untouched()).1 { format!("{} (recommended)", text) } else { text.to_string() }
             }
             Field::Start => if self.encoding() { "[ Encoding... Esc: cancel ]".to_string() } else { "[ Start ]".to_string() },
         }
+    }
+
+    // The GPU kind gpu-detect found (nvenc, qsv or vaapi), None if no GPU encoder works or the check still runs
+    fn gpu_kind(&self) -> Option<&str> {
+        self.gpu_values.get("gpu_kind").map(String::as_str).filter(|kind| !kind.is_empty())
+    }
+
+    // Reads what gpu-detect printed; at its end the log says which GPU encoder is used
+    fn read_gpu_detect_events(&mut self) {
+        let Some(job) = &self.gpu_job else { return };
+        let events: Vec<CoreEvent> = job.events.try_iter().collect();
+        for event in events {
+            match event {
+                CoreEvent::Value(key, value) => {
+                    self.gpu_values.insert(key, value);
+                }
+                CoreEvent::Log(_) => {}
+                CoreEvent::Finished(_) => {
+                    self.gpu_job = None;
+                    let get = |key: &str| self.gpu_values.get(key).cloned().unwrap_or_default();
+                    let text = match self.gpu_kind() {
+                        Some(kind) => format!("GPU: {} ({}: HEVC {}, AV1 {}).", get("gpu_name"), gpu_kind_text(kind), get("gpu_hevc"), get("gpu_av1")),
+                        None => "GPU: no GPU encoder works (NVENC, QSV and VAAPI test encodes), the video is encoded on the CPU.".to_string(),
+                    };
+                    if let Some(note) = self.gpu_values.get("gpu_note").cloned() {
+                        self.add_log(&format!("GPU: {}", note));
+                    }
+                    self.add_log(&text);
+                }
+            }
+        }
+    }
+
+    // GPU or CPU for the current choices, and the text shown beside the form (same rules as the Windows window):
+    // CPU for every 2-pass, Lossless, "CPU only" in Settings, no GPU encoder for the codec, and video the GPU does not decode
+    fn encoder_choice(&self) -> (bool, String) {
+        let cpu = format!("CPU ({})", if self.codec == Codec::Av1 && !self.is_lossless() { "libsvtav1" } else { "libx265" });
+        if self.gpu_job.is_some() {
+            return (false, format!("{}: looking for a GPU (test encodes)...", cpu));
+        }
+        if self.is_whatsapp() {
+            return (false, format!("{}: 2-pass encoding runs on the CPU only (only 2-pass hits the 180MB target exactly).", cpu));
+        }
+        if self.is_merge() && self.merge_mode_key() == "target-size" {
+            return (false, format!("{}: 2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly).", cpu));
+        }
+        if self.is_lossless() {
+            return (false, format!("{}: Lossless runs on the CPU only.", cpu));
+        }
+        if self.encoder_mode == 1 {
+            return (false, format!("{}: 'CPU only' is selected in settings.", cpu));
+        }
+        let Some(kind) = self.gpu_kind() else {
+            return (false, format!("{}: no GPU encoder works (NVENC, QSV and VAAPI test encodes).", cpu));
+        };
+        let get = |key: &str| self.gpu_values.get(key).cloned().unwrap_or_default();
+        let (codec, codec_text) = if self.codec == Codec::Av1 { ("av1", "AV1") } else { ("hevc", "HEVC") };
+        if get(&format!("gpu_{}", codec)) != "yes" {
+            return (false, format!("{}: {} cannot encode {}.", cpu, get("gpu_name"), codec_text));
+        }
+        if !self.is_merge() {
+            if let Some(values) = &self.video {
+                let video_codec = values.get("video_codec").cloned().unwrap_or_default();
+                if !GPU_DECODE_CODECS.contains(&video_codec.as_str()) {
+                    return (false, format!("{}: GPU decoding is only used for H.264, HEVC, MPEG-2, VP9 and AV1 video. This video is {}.", cpu, video_codec));
+                }
+            }
+        }
+        let encoder = format!("{}_{}", codec, kind);
+        let text = if self.tab == 3 {
+            format!("Speed-up: {} ({}), with fallback to {}. 2-pass to 180MB (if needed): {}.", get("gpu_name"), encoder, cpu, cpu)
+        } else if self.is_merge() {
+            format!(
+                "GPU: {} ({}, full {} transcode), with fallback to {}. A file with videos of other sizes, rotated video or a codec the GPU does not decode is made on the CPU (the Log shows which).",
+                get("gpu_name"), encoder, gpu_kind_text(kind), cpu
+            )
+        } else {
+            format!("GPU: {} ({}, full {} transcode), with fallback to {}.", get("gpu_name"), encoder, gpu_kind_text(kind), cpu)
+        };
+        (true, text)
+    }
+
+    // "" on the WhatsApp tab: its note already says that it runs on the CPU only
+    pub fn encoder_text(&self) -> String {
+        if self.is_whatsapp() {
+            return String::new();
+        }
+        self.encoder_choice().1
     }
 
     // One line about the chosen video, e.g. "h264 1280x720, 0:01:24, audio aac 128 kbit/s"
@@ -349,14 +705,112 @@ impl App {
             KeyCode::Esc if self.encoding() => {
                 self.popup = Popup::Confirm("Cancel the encode? The unfinished output file is deleted. (y/N)".to_string(), ConfirmAction::CancelEncode)
             }
-            _ if self.tab == 0 => self.on_form_key(key),
-            _ => {}
+            _ => self.on_form_key(key),
+        }
+    }
+
+    // ===== mouse =====
+
+    // Left click selects; a click on the selected line does what Enter does (next choice, browse, Start);
+    // right click on the selected choice: previous choice; wheel: move in the form, the browser or the log under the pointer
+    pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        let screen = self.screen.get();
+        let at = Position::new(mouse.column, mouse.row);
+        let step: isize = match mouse.kind {
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::Down(_) => 0,
+            _ => return,
+        };
+        if !matches!(self.popup, Popup::None) {
+            self.on_popup_mouse(at, step, screen);
+            return;
+        }
+        if self.editing.is_some() {
+            // a click away from a text field keeps the typed text, like Enter
+            self.on_edit_key(KeyEvent::from(KeyCode::Enter));
+        }
+        if step != 0 {
+            if screen.log.contains(at) {
+                self.log_scroll = if step < 0 { (self.log_scroll + 3).min(self.log.len()) } else { self.log_scroll.saturating_sub(3) };
+            } else if screen.form.contains(at) {
+                self.on_form_key(KeyEvent::from(if step < 0 { KeyCode::Up } else { KeyCode::Down }));
+            }
+            return;
+        }
+        if let Some(tab) = crate::ui::tab_at(screen.tabs, at) {
+            self.tab = tab;
+            return;
+        }
+        if !screen.form.contains(at) {
+            return;
+        }
+        let fields = self.visible_fields();
+        let Some(&field) = fields.get(screen.form_offset + (at.y - screen.form.y) as usize) else { return };
+        // Start is a button: one click; the other fields: the first click only selects
+        if field != self.focus && field != Field::Start {
+            self.focus = field;
+            return;
+        }
+        self.focus = field;
+        match field {
+            Field::Input | Field::Library | Field::Output => self.on_form_key(KeyEvent::from(KeyCode::Char('b'))),
+            Field::CustomCrf | Field::TargetMb | Field::Start => self.on_form_key(KeyEvent::from(KeyCode::Enter)),
+            _ => self.change_choice(if mouse.kind == MouseEventKind::Down(MouseButton::Right) { -1 } else { 1 }),
+        }
+    }
+
+    // Browser and settings: click an entry to select it, click it again to open / choose / change it; a click outside closes
+    fn on_popup_mouse(&mut self, at: Position, step: isize, screen: ScreenAreas) {
+        let inside = screen.popup.contains(at);
+        let row = if screen.popup_list.contains(at) { Some(screen.popup_offset + (at.y - screen.popup_list.y) as usize) } else { None };
+        match &mut self.popup {
+            Popup::Picker(picker) => {
+                if step != 0 {
+                    picker.move_by(step * 3);
+                } else if !inside {
+                    self.popup = Popup::None;
+                } else if let Some(row) = row.filter(|row| *row < picker.entries.len()) {
+                    if row == picker.selected {
+                        self.on_popup_key(KeyEvent::from(KeyCode::Enter));
+                    } else {
+                        picker.selected = row;
+                    }
+                }
+            }
+            Popup::Settings(selected) => {
+                if step != 0 {
+                    return;
+                }
+                if !inside {
+                    self.popup = Popup::None;
+                } else if let Some(row) = row.filter(|row| *row < SETTINGS_ROWS) {
+                    if row == *selected {
+                        self.on_popup_key(KeyEvent::from(KeyCode::Enter));
+                    } else {
+                        *selected = row;
+                    }
+                }
+            }
+            // a yes/no question is answered with the keyboard only (y / n), so a stray click cannot cancel an encode
+            Popup::Confirm(..) => {}
+            Popup::Help => {
+                if step == 0 {
+                    self.popup = Popup::None;
+                }
+            }
+            Popup::None => {}
         }
     }
 
     fn on_form_key(&mut self, key: KeyEvent) {
         let fields = self.visible_fields();
         let position = fields.iter().position(|field| *field == self.focus).unwrap_or(0);
+        // While an encode runs, the video, the output folder and the CRF value stay as they are (choices are locked in change_choice)
+        let edits_text = matches!(key.code, KeyCode::Char('b') | KeyCode::Enter) && self.focus != Field::Start;
+        if self.encoding() && edits_text {
+            return;
+        }
         match key.code {
             KeyCode::Up => self.focus = fields[position.saturating_sub(1)],
             KeyCode::Down => self.focus = fields[(position + 1).min(fields.len() - 1)],
@@ -365,8 +819,10 @@ impl App {
             KeyCode::Char('b') => self.open_picker(),
             KeyCode::Enter => match self.focus {
                 Field::Input => self.editing = Some(self.input.clone()),
+                Field::Library => self.editing = Some(self.library.clone()),
                 Field::Output => self.editing = Some(self.output_folder.clone()),
                 Field::CustomCrf => self.editing = Some(self.custom_crf.clone()),
+                Field::TargetMb => self.editing = Some(self.target_mb.clone()),
                 Field::Start => self.start(),
                 _ => self.change_choice(1),
             },
@@ -388,8 +844,10 @@ impl App {
                 let text = self.editing.take().unwrap_or_default();
                 match self.focus {
                     Field::Input => self.set_input(text.trim()),
+                    Field::Library => self.set_library(text.trim()),
                     Field::Output => self.set_output_folder(text.trim()),
                     Field::CustomCrf => self.custom_crf = text.trim().to_string(),
+                    Field::TargetMb => self.target_mb = text.trim().to_string(),
                     _ => {}
                 }
             }
@@ -411,9 +869,18 @@ impl App {
                     self.quality = Quality::Good;
                 }
             }
+            Field::Ratio => self.ratio = turn(self.ratio, form::RATIO_CHOICES.len()),
+            Field::PerFolder => self.per_folder = turn(self.per_folder, 2),
+            Field::MergeMode => {
+                let choices = self.merge_mode_choices();
+                let index = choices.iter().position(|choice| choice.1 == self.merge_mode_key()).unwrap_or(0);
+                let key = choices[turn(index, choices.len())].1;
+                self.merge_mode = form::MERGE_MODE_CHOICES.iter().position(|choice| choice.1 == key).unwrap_or(0);
+            }
+            Field::Subtitles => self.subtitles = turn(self.subtitles, form::MERGE_SUBTITLE_CHOICES.len()),
             Field::Quality => {
-                let choices = form::quality_choices(self.codec);
-                let index = choices.iter().position(|choice| choice.1 == self.quality).unwrap_or(0);
+                let choices = self.quality_choices();
+                let index = choices.iter().position(|choice| choice.1 == self.mode_quality()).unwrap_or(0);
                 self.quality = choices[turn(index, choices.len())].1;
             }
             Field::Preset => self.preset = turn(self.preset, 2),
@@ -426,7 +893,7 @@ impl App {
                 }
             }
             Field::VfrType => self.vfr_type = turn(self.vfr_type, 2),
-            Field::IncludeAudio => self.include_audio = turn(self.include_audio, 2),
+            Field::IncludeAudio if !self.speed_up_without_audio() => self.include_audio = turn(self.include_audio, 2),
             // A new mono or type answer brings Audio back to the recommended choice for these answers
             Field::Mono => {
                 self.mono = turn(self.mono, 2);
@@ -444,7 +911,7 @@ impl App {
     fn set_input(&mut self, path: &str) {
         self.input = path.to_string();
         self.video = None;
-        self.stop_audio_check();
+        self.video_check.stop();
         if path.is_empty() {
             return;
         }
@@ -463,45 +930,177 @@ impl App {
     // The left/right check reads the whole audio track, so it starts at once in the background (like a media library
     // scan) and is usually done before the user has gone through the other choices
     fn start_audio_check(&mut self) {
-        match core::start(JobKind::AudioCheck, vec!["check-audio".to_string(), self.input.clone()]) {
-            Ok(job) => self.audio_check = Some(job),
+        let files = vec![self.input.clone()];
+        if let Err(error) = self.video_check.start(files) {
+            self.add_log(&error);
+        }
+    }
+
+    // Stops both left/right checks (when the app ends)
+    pub fn stop_audio_check(&mut self) {
+        self.video_check.stop();
+        self.library_check.stop();
+        if let Some(job) = self.library_scan.take() {
+            core::cancel(&job);
+        }
+    }
+
+    fn read_audio_check_events(&mut self) {
+        if self.video_check.read_events() {
+            self.add_log(&self.video_check.text());
+        }
+        if self.library_check.read_events() {
+            self.add_log(&self.library_check.text());
+        }
+    }
+
+    // ===== Merge library: the library folder =====
+
+    // A new library: merge-scan reads every video (one ffprobe each) in the background; the left/right check of all videos
+    // with audio starts when it is done
+    fn set_library(&mut self, path: &str) {
+        if let Some(job) = self.library_scan.take() {
+            core::cancel(&job);
+        }
+        self.library_check.stop();
+        self.library = path.to_string();
+        self.library_values.clear();
+        self.library_videos.clear();
+        self.library_subtitles.clear();
+        if path.is_empty() {
+            return;
+        }
+        if !Path::new(path).is_dir() {
+            self.add_log(&format!("Folder not found: '{}'. Please choose the folder of the library.", path));
+            return;
+        }
+        match core::start(JobKind::Scan, vec!["merge-scan".to_string(), "--".to_string(), path.to_string()]) {
+            Ok(job) => {
+                self.library_scan = Some(job);
+                self.add_log(&format!("Library: {} - reading the video details...", path));
+            }
             Err(error) => self.add_log(&error),
         }
     }
 
-    pub fn stop_audio_check(&mut self) {
-        if let Some(job) = self.audio_check.take() {
-            core::cancel(&job);
-        }
-        self.audio_check_values.clear();
-        self.audio_check_progress = Progress::default();
-    }
-
-    fn read_audio_check_events(&mut self) {
-        let Some(job) = &self.audio_check else { return };
+    fn read_library_scan_events(&mut self) {
+        let Some(job) = &self.library_scan else { return };
         let events: Vec<CoreEvent> = job.events.try_iter().collect();
         for event in events {
             match event {
                 CoreEvent::Log(_) => {}
-                CoreEvent::Value(key, value) => {
-                    match key.as_str() {
-                        "duration_us" => self.audio_check_progress.duration_us = value.parse().unwrap_or(0),
-                        "out_time_us" => self.audio_check_progress.out_time_us = value.parse().unwrap_or(self.audio_check_progress.out_time_us),
-                        _ => {}
+                CoreEvent::Value(key, value) => match key.as_str() {
+                    "video" => {
+                        let mut parts = value.splitn(3, '|');
+                        let duration = parts.next().and_then(|text| text.parse().ok()).unwrap_or(0);
+                        let audio = parts.next() == Some("yes");
+                        self.library_videos.push((duration, audio, parts.next().unwrap_or("").to_string()));
                     }
-                    self.audio_check_values.insert(key, value);
-                }
-                CoreEvent::Finished(_) => {
-                    self.audio_check = None;
-                    if self.audio_check_value("same_left_right").is_empty() {
-                        // e.g. the core could not start ffmpeg: stereo, as for a failed check
-                        self.audio_check_values.insert("same_left_right".to_string(), "no".to_string());
-                        self.audio_check_values.insert("text".to_string(), "The left/right check did not work, the audio stays stereo.".to_string());
+                    "subtitles" => {
+                        let (count, label) = value.split_once('|').unwrap_or(("0", ""));
+                        self.library_subtitles.push((count.to_string(), label.to_string()));
                     }
-                    self.add_log(&self.audio_check_text());
+                    "unreadable" => self.add_log(&format!("No video or no duration that ffprobe can read: {}", value)),
+                    "note" | "error" => self.add_log(&value),
+                    _ => {
+                        self.library_values.insert(key, value);
+                    }
+                },
+                CoreEvent::Finished(code) => {
+                    self.library_scan = None;
+                    self.on_library_scanned(code == Some(0));
                 }
             }
         }
+    }
+
+    // Lists the videos in the log (the order of the merge, as Merger.ps1 shows it) and starts the left/right check
+    fn on_library_scanned(&mut self, ok: bool) {
+        if !ok {
+            self.library_values.clear();
+            self.add_log("The library cannot be merged, see the messages above.");
+            return;
+        }
+        let total: u64 = self.library_videos.iter().map(|video| video.0).sum();
+        self.add_log(&format!("Found {}, {} in total, in this order:", video_count_text(self.library_videos.len()), format_duration(total as f64 / 1e6)));
+        let lines: Vec<String> = self.library_videos.iter().enumerate().map(|(index, video)| format!("{:4}. {}  ({})", index + 1, video.2, format_duration(video.0 as f64 / 1e6))).collect();
+        for line in lines {
+            self.add_log(&line);
+        }
+        self.add_log(&self.subtitles_found_text());
+        let files: Vec<String> = self.library_videos.iter().filter(|video| video.1).map(|video| format!("{}/{}", self.library_value("library"), video.2)).collect();
+        if !files.is_empty() {
+            if let Err(error) = self.library_check.start(files) {
+                self.add_log(&error);
+            }
+        }
+    }
+
+    // "Subtitles found: 'und' in 3 of 9 videos, ..." (as Merger.ps1)
+    fn subtitles_found_text(&self) -> String {
+        if self.library_subtitles.is_empty() {
+            return "No subtitles found (.vtt, .srt, .ass, .ssa next to the videos, or text subtitle tracks in the videos).".to_string();
+        }
+        let labels: Vec<String> = self.library_subtitles.iter().map(|(count, label)| format!("'{}' in {} of {} videos", label, count, self.library_videos.len())).collect();
+        format!("Subtitles found: {}", labels.join(", "))
+    }
+
+    // First line of the side panel in Merge library
+    pub fn library_summary(&self) -> String {
+        if self.library.is_empty() {
+            return "No library chosen".to_string();
+        }
+        if self.library_scan.is_some() {
+            let number = self.library_value("probe_number");
+            let count = self.library_value("probe_count");
+            if count.is_empty() {
+                return "Looking for videos...".to_string();
+            }
+            return format!("Reading video details {} of {}...", if number.is_empty() { "0".to_string() } else { number }, count);
+        }
+        if !self.library_ready() {
+            return "The library cannot be merged, see the log.".to_string();
+        }
+        let total: u64 = self.library_videos.iter().map(|video| video.0).sum();
+        format!("{}, {} in total", video_count_text(self.library_videos.len()), format_duration(total as f64 / 1e6))
+    }
+
+    // The notes of Merge library under the library info
+    fn merge_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.library_ready() {
+            return notes;
+        }
+        if self.is_lossless() {
+            let problem = self.merge_lossless_problem();
+            if problem.is_empty() {
+                notes.push("Lossless: every frame bit-identical to the decoded source, the audio is re-encoded.".to_string());
+            } else {
+                notes.push(format!("Lossless is not possible: {}. Please choose another mode.", problem));
+            }
+        }
+        if self.library_value("any_hdr") == "yes" {
+            if self.is_lossless() {
+                notes.push("HDR videos found: Lossless keeps them as they are (HDR, not 8-bit).".to_string());
+            } else {
+                notes.push("HDR videos found: they are converted to SDR with tone mapping, the output is 8-bit.".to_string());
+            }
+        }
+        if self.merge_mode_key() == "target-size" && self.with_audio() {
+            notes.push("Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the size math subtracts the audio bitrate).".to_string());
+        }
+        notes.push(self.subtitles_found_text());
+        notes.push("Parts are made in '<output name>.parts' next to the output and deleted at the end. If the merge stops, Start the same merge again: the finished parts are used again.".to_string());
+        notes
+    }
+
+    // Total time left of a running merge (all its output files), counted down between the backend's updates
+    pub fn merge_time_left_text(&self) -> Option<String> {
+        let (seconds, at) = self.merge_left?;
+        if seconds < 0.0 {
+            return Some("Total: measuring the speed...".to_string());
+        }
+        Some(format!("Total (all parts and joins): about {} left", format_duration((seconds - at.elapsed().as_secs_f64()).max(0.0))))
     }
 
     fn set_output_folder(&mut self, path: &str) {
@@ -516,9 +1115,11 @@ impl App {
     fn open_picker(&mut self) {
         let (mode, current) = match self.focus {
             Field::Input => (PickerMode::Video, self.input.clone()),
+            Field::Library => (PickerMode::Folder, self.library.clone()),
             Field::Output => (PickerMode::Folder, self.output_folder.clone()),
             _ => return,
         };
+        self.picker_field = self.focus;
         let current = PathBuf::from(current);
         let start = if current.is_dir() {
             current
@@ -541,24 +1142,28 @@ impl App {
                 KeyCode::Esc => self.popup = Popup::None,
                 KeyCode::Enter | KeyCode::Right => {
                     if let PickerResult::Chosen(path) = picker.enter() {
-                        let mode = picker.mode;
                         self.popup = Popup::None;
                         let text = path.to_string_lossy().to_string();
-                        if mode == PickerMode::Video { self.set_input(&text) } else { self.set_output_folder(&text) }
+                        match self.picker_field {
+                            Field::Input => self.set_input(&text),
+                            Field::Library => self.set_library(&text),
+                            _ => self.set_output_folder(&text),
+                        }
                     }
                 }
                 _ => {}
             },
             Popup::Settings(row) => match key.code {
-                KeyCode::Up | KeyCode::Down => *row = 1 - *row,
-                KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
-                    if *row == 0 {
-                        self.toggle_theme();
-                    } else {
+                KeyCode::Up => *row = (*row + SETTINGS_ROWS - 1) % SETTINGS_ROWS,
+                KeyCode::Down => *row = (*row + 1) % SETTINGS_ROWS,
+                KeyCode::Left | KeyCode::Right | KeyCode::Enter => match *row {
+                    0 => self.toggle_theme(),
+                    1 => {
                         self.border_mode = (self.border_mode + 1) % BORDER_CHOICES.len();
                         self.apply_border_mode();
                     }
-                }
+                    _ => self.encoder_mode = (self.encoder_mode + 1) % ENCODER_CHOICES.len(),
+                },
                 KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q') => self.popup = Popup::None,
                 _ => {}
             },
@@ -599,31 +1204,100 @@ impl App {
 
     // ===== running the backend =====
 
+    // The options of "hevc-core.sh merge" for the Merge library tab (see the header of hevc-core.sh)
+    fn merge_options(&self) -> Result<Vec<String>, String> {
+        let mode = self.merge_mode_key();
+        let mut options = vec!["--mode".to_string(), mode.to_string()];
+        if mode == "speedup" {
+            options.extend(["--ratio".to_string(), form::RATIO_CHOICES[self.ratio].to_string()]);
+        }
+        options.extend(["--codec".to_string(), if self.codec == Codec::Av1 { "av1" } else { "hevc" }.to_string()]);
+        if mode == "reduce" || mode == "speedup" {
+            let quality = match self.mode_quality() {
+                Quality::Normal => "normal".to_string(),
+                Quality::Low => "low".to_string(),
+                Quality::Custom => {
+                    let max = form::max_crf(self.codec);
+                    match self.custom_crf.parse::<u32>() {
+                        Ok(value) if (1..=max).contains(&value) => value.to_string(),
+                        _ => return Err(format!("CRF value must be a whole number from 1 to {}.", max)),
+                    }
+                }
+                _ => "good".to_string(),
+            };
+            options.extend(["--quality".to_string(), quality]);
+        }
+        if mode == "target-size" {
+            match self.target_mb.parse::<u64>() {
+                Ok(value) if value >= 1 => options.extend(["--target-mb".to_string(), value.to_string()]),
+                _ => return Err("Target size: please enter a whole number of MB, e.g. 180 or 2000.".to_string()),
+            }
+        }
+        options.extend(["--preset".to_string(), form::preset_choices(self.codec)[self.preset].1.to_string()]);
+        let fps = if self.is_lossless() { form::LOSSLESS_FPS_CHOICES[self.lossless_fps].1 } else { form::FPS_CHOICES[self.fps].1 };
+        options.extend(["--fps".to_string(), fps.to_string()]);
+        options.extend(["--vfr-type".to_string(), form::VFR_TYPE_CHOICES[self.vfr_type].1.to_string()]);
+        if self.with_audio() && mode == "target-size" {
+            // Opus 64k mono when left and right are the same (or all videos are mono), else Opus 96k stereo; not asked
+            let same = self.audio_check_value("same_left_right") == "yes" || self.audio_check_value("all_mono") == "yes";
+            options.extend(["--audio".to_string(), "opus-96".to_string(), "--mono".to_string(), if same { "yes" } else { "no" }.to_string()]);
+        } else if self.with_audio() {
+            options.extend(["--audio".to_string(), self.selected_audio_key().to_string()]);
+            options.extend(["--mono".to_string(), if self.audio_answers().0 { "yes" } else { "no" }.to_string()]);
+        } else {
+            options.extend(["--audio".to_string(), "none".to_string()]);
+        }
+        options.extend(["--per-folder".to_string(), if self.per_folder_chosen() { "yes" } else { "no" }.to_string()]);
+        let subtitles = if self.library_subtitles.is_empty() { "none" } else { form::MERGE_SUBTITLE_CHOICES[self.subtitles].1 };
+        options.extend(["--subtitles".to_string(), subtitles.to_string()]);
+        if !self.output_folder.is_empty() {
+            options.extend(["--output-dir".to_string(), self.output_folder.clone()]);
+        }
+        if self.encoder_choice().0 {
+            options.extend(["--gpu".to_string(), self.gpu_kind().unwrap_or_default().to_string()]);
+        }
+        Ok(options)
+    }
+
     // The backend options for the current choices (see the header of hevc-core.sh)
     fn core_options(&self) -> Result<Vec<String>, String> {
-        let mut options = Vec::new();
+        if self.is_merge() {
+            return self.merge_options();
+        }
+        let mut options = vec!["--mode".to_string(), TAB_MODES[self.tab].to_string()];
+        if self.is_speed_up() {
+            options.extend(["--ratio".to_string(), form::RATIO_CHOICES[self.ratio].to_string()]);
+        }
         options.push("--codec".to_string());
         options.push(if self.codec == Codec::Av1 { "av1" } else { "hevc" }.to_string());
-        let quality = match self.quality {
-            Quality::Good => "good".to_string(),
-            Quality::Normal => "normal".to_string(),
-            Quality::Low => "low".to_string(),
-            Quality::Lossless => "lossless".to_string(),
-            Quality::Custom => {
-                let max = form::max_crf(self.codec);
-                match self.custom_crf.parse::<u32>() {
-                    Ok(value) if (1..=max).contains(&value) => value.to_string(),
-                    _ => return Err(format!("CRF value must be a whole number from 1 to {}.", max)),
+        // WhatsApp: no quality, the 180 MB math decides the bitrate
+        if !self.is_whatsapp() {
+            let quality = match self.mode_quality() {
+                Quality::Good => "good".to_string(),
+                Quality::Normal => "normal".to_string(),
+                Quality::Low => "low".to_string(),
+                Quality::Lossless => "lossless".to_string(),
+                Quality::Custom => {
+                    let max = form::max_crf(self.codec);
+                    match self.custom_crf.parse::<u32>() {
+                        Ok(value) if (1..=max).contains(&value) => value.to_string(),
+                        _ => return Err(format!("CRF value must be a whole number from 1 to {}.", max)),
+                    }
                 }
-            }
-        };
-        options.extend(["--quality".to_string(), quality]);
+            };
+            options.extend(["--quality".to_string(), quality]);
+        }
         options.extend(["--preset".to_string(), form::preset_choices(self.codec)[self.preset].1.to_string()]);
         let fps = if self.is_lossless() { form::LOSSLESS_FPS_CHOICES[self.lossless_fps].1 } else { form::FPS_CHOICES[self.fps].1 };
         options.extend(["--fps".to_string(), fps.to_string()]);
         options.extend(["--vfr-type".to_string(), form::VFR_TYPE_CHOICES[self.vfr_type].1.to_string()]);
         options.extend(["--hdr".to_string(), form::hdr_choices(self.codec)[self.hdr].1.to_string()]);
-        if self.with_audio() {
+        if self.is_whatsapp() && self.with_audio() {
+            // Opus 64k mono when left and right are the same (or the source is mono), else Opus 96k stereo; no question
+            let same = self.audio_check_value("same_left_right") == "yes" || self.audio_check_value("all_mono") == "yes";
+            options.extend(["--audio".to_string(), "opus-96".to_string()]);
+            options.extend(["--mono".to_string(), if same { "yes" } else { "no" }.to_string()]);
+        } else if self.with_audio() {
             options.extend(["--audio".to_string(), self.selected_audio_key().to_string()]);
             options.extend(["--mono".to_string(), if self.audio_answers().0 { "yes" } else { "no" }.to_string()]);
         } else {
@@ -631,6 +1305,9 @@ impl App {
         }
         if !self.output_folder.is_empty() {
             options.extend(["--output-dir".to_string(), self.output_folder.clone()]);
+        }
+        if self.encoder_choice().0 {
+            options.extend(["--gpu".to_string(), self.gpu_kind().unwrap_or_default().to_string()]);
         }
         Ok(options)
     }
@@ -640,7 +1317,20 @@ impl App {
         if self.encoding() {
             return;
         }
-        if self.video.is_none() {
+        if self.is_merge() {
+            if self.library_scan.is_some() {
+                self.add_log("Reading the video details of the library. Start is possible when it is done.");
+                return;
+            }
+            if !self.library_ready() {
+                self.add_log("Choose a library first (Library field: Enter to type a folder, b to browse).");
+                return;
+            }
+            if self.is_lossless() && !self.merge_lossless_problem().is_empty() {
+                self.add_log(&format!("Lossless is not possible: {}. Please choose another mode.", self.merge_lossless_problem()));
+                return;
+            }
+        } else if self.video.is_none() {
             self.add_log("Choose a video first (Video field: Enter to type a path, b to browse).");
             return;
         }
@@ -653,7 +1343,7 @@ impl App {
             return;
         }
         if self.is_lossless() {
-            self.add_log("Lossless: estimating the output size with a short test encode (no file is written)...");
+            self.add_log("Lossless: estimating the output size with short test encodes (no file is written)...");
             self.start_job(JobKind::Estimate);
         } else {
             self.start_job(JobKind::Encode);
@@ -662,16 +1352,29 @@ impl App {
 
     fn start_job(&mut self, kind: JobKind) {
         let Ok(mut arguments) = self.core_options() else { return };
-        let command = if kind == JobKind::Estimate { "estimate-lossless" } else { "encode" };
-        arguments.insert(0, command.to_string());
-        arguments.push("--".to_string());
-        arguments.push(self.input.clone());
-        match core::start(kind, arguments) {
+        if self.is_merge() {
+            // merge --estimate-lossless only prints the size estimate
+            arguments.insert(0, "merge".to_string());
+            if kind == JobKind::Estimate {
+                arguments.push("--estimate-lossless".to_string());
+            }
+            arguments.push("--".to_string());
+            arguments.push(self.library.clone());
+        } else {
+            let command = if kind == JobKind::Estimate { "estimate-lossless" } else { "encode" };
+            arguments.insert(0, command.to_string());
+            arguments.push("--".to_string());
+            arguments.push(self.input.clone());
+        }
+        // An encode runs on when the terminal closes (start_detached); the size estimate is short and ends with the app
+        let started = if kind == JobKind::Encode { core::start_detached(kind, arguments) } else { core::start(kind, arguments) };
+        match started {
             Ok(job) => {
                 self.job = Some(job);
                 self.job_values.clear();
                 self.progress = Progress::default();
                 self.status = if kind == JobKind::Estimate { "Estimating size...".to_string() } else { "Encoding...".to_string() };
+                self.merge_left = None;
                 self.log_scroll = 0;
             }
             Err(error) => self.add_log(&error),
@@ -688,6 +1391,8 @@ impl App {
     // Reads everything the backend printed since the last screen update
     pub fn read_core_events(&mut self) {
         self.read_audio_check_events();
+        self.read_library_scan_events();
+        self.read_gpu_detect_events();
         let Some(job) = &self.job else { return };
         let kind = job.kind;
         let events: Vec<CoreEvent> = job.events.try_iter().collect();
@@ -705,14 +1410,55 @@ impl App {
         }
         self.job_values.extend(values);
         if let Some(code) = finished {
-            self.job = None;
+            let folder = self.job.take().and_then(|job| job.folder);
             self.on_job_finished(kind, code);
+            if let Some(folder) = folder {
+                core::remove_job_folder(&folder);
+            }
         }
+    }
+
+    // An encode of an earlier run of the app: one that still runs is followed again (the terminal was closed or the SSH
+    // connection dropped); else one that ended while the app was closed is shown (its messages, then DONE or Failed).
+    // shortcut: one job per start; more job folders (rare: several encodes ended while the app was closed) come next start
+    fn reattach_job(&mut self) {
+        let jobs = core::found_jobs();
+        let Some(found) = jobs.iter().rev().find(|job| job.running).or_else(|| jobs.first()) else { return };
+        let arguments = found.arguments.clone();
+        self.tab = if arguments.first().map(String::as_str) == Some("merge") {
+            4
+        } else {
+            let mode = arguments.iter().position(|argument| argument == "--mode").and_then(|index| arguments.get(index + 1));
+            mode.and_then(|mode| TAB_MODES.iter().position(|tab_mode| tab_mode == mode)).unwrap_or(0)
+        };
+        let command = format!("hevc-core.sh {}", arguments.join(" "));
+        if found.running {
+            self.reattach_note = Some(format!("Re-attached: this encode started earlier and still runs (pid {}): {}", found.pid, command));
+            self.status = "Encoding...".to_string();
+        } else {
+            self.reattach_note = Some(format!("This encode ended while the app was closed (its messages are above): {}", command));
+        }
+        self.job = Some(core::follow(JobKind::Encode, found.pid, found.folder.clone()));
+        self.job_values.clear();
+        self.progress = Progress::default();
+        self.merge_left = None;
     }
 
     fn on_core_value(&mut self, key: &str, value: &str) {
         match key {
             "note" | "error" => self.add_log(value),
+            "subtitle_file" => self.add_log(&format!("Subtitles: {}", value)),
+            "caught_up" => {
+                if let Some(note) = self.reattach_note.take() {
+                    self.add_log(&note);
+                }
+            }
+            "merge_left_s" => self.merge_left = value.parse().ok().map(|seconds| (seconds, Instant::now())),
+            // A new ffmpeg run (2-pass: pass 1, pass 2; All in one: speed-up, then maybe the 2-pass): its own progress
+            "step" => {
+                self.status = format!("Encoding: {}", value);
+                self.progress.out_time_us = 0;
+            }
             "command" => self.add_log(&format!("Running command: {}", value)),
             "duration_us" => self.progress.duration_us = value.parse().unwrap_or(0),
             "out_time_us" => self.progress.out_time_us = value.parse().unwrap_or(self.progress.out_time_us),
@@ -731,6 +1477,14 @@ impl App {
                 return;
             }
             let get = |key: &str| values.get(key).cloned().unwrap_or_default();
+            if get("larger_than_input") == "unknown" {
+                self.status = String::new();
+                self.popup = Popup::Confirm(
+                    "Lossless: the size could not be estimated (no test encode worked). Lossless output is often larger than the input. Continue anyway? (y/N)".to_string(),
+                    ConfirmAction::StartLosslessEncode,
+                );
+                return;
+            }
             self.add_log(&format!("Lossless: estimated output size about {} MB, input size {} MB.", get("output_mb"), get("input_mb")));
             if get("larger_than_input") == "yes" {
                 self.status = String::new();
@@ -744,7 +1498,15 @@ impl App {
             return;
         }
         let output = values.get("output").cloned().unwrap_or_default();
+        let merge = values.contains_key("merge_files");
+        self.merge_left = None;
         match values.get("result").map(String::as_str) {
+            Some("done") if merge => {
+                self.status = "Done".to_string();
+                self.progress.out_time_us = self.progress.duration_us;
+                self.add_log("DONE: the merge is finished (the output files are listed above).");
+            }
+            Some("cancelled") if merge => self.status = "Cancelled".to_string(),
             Some("done") => {
                 let size = values.get("size_bytes").and_then(|value| value.parse::<f64>().ok()).unwrap_or(0.0);
                 self.status = "Done".to_string();
@@ -764,6 +1526,95 @@ impl App {
             self.should_quit = true;
         }
     }
+}
+
+// The left/right check (hevc-core.sh check-audio) of one video, or of all videos with audio of a library
+#[derive(Default)]
+struct AudioCheck {
+    job: Option<Job>,
+    values: HashMap<String, String>,
+    progress: Progress,
+}
+
+impl AudioCheck {
+    fn start(&mut self, files: Vec<String>) -> Result<(), String> {
+        self.stop();
+        let mut arguments = vec!["check-audio".to_string(), "--".to_string()];
+        arguments.extend(files);
+        self.job = Some(core::start(JobKind::AudioCheck, arguments)?);
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(job) = self.job.take() {
+            core::cancel(&job);
+        }
+        self.values.clear();
+        self.progress = Progress::default();
+    }
+
+    // Reads what the check printed since the last screen update; true when it has just ended
+    fn read_events(&mut self) -> bool {
+        let Some(job) = &self.job else { return false };
+        let events: Vec<CoreEvent> = job.events.try_iter().collect();
+        let mut finished = false;
+        for event in events {
+            match event {
+                CoreEvent::Log(_) => {}
+                CoreEvent::Value(key, value) => {
+                    match key.as_str() {
+                        "duration_us" => {
+                            self.progress.duration_us = value.parse().unwrap_or(0);
+                            self.progress.out_time_us = 0;
+                        }
+                        "out_time_us" => self.progress.out_time_us = value.parse().unwrap_or(self.progress.out_time_us),
+                        _ => {}
+                    }
+                    self.values.insert(key, value);
+                }
+                CoreEvent::Finished(_) => finished = true,
+            }
+        }
+        if finished {
+            self.job = None;
+            if !self.values.contains_key("same_left_right") {
+                // e.g. the core could not start ffmpeg: stereo, as for a failed check
+                self.values.insert("same_left_right".to_string(), "no".to_string());
+                self.values.insert("text".to_string(), "The left/right check did not work, the audio stays stereo.".to_string());
+            }
+        }
+        finished
+    }
+
+    // "Checking ... 45%" (several videos: "video 3 of 120, 45%") while it runs, its result line when it is done
+    fn text(&self) -> String {
+        let get = |key: &str| self.values.get(key).cloned().unwrap_or_default();
+        if self.job.is_some() {
+            let percent = if self.progress.duration_us > 0 { (self.progress.out_time_us as f64 / self.progress.duration_us as f64 * 100.0).clamp(0.0, 99.0) } else { 0.0 };
+            let count = get("file_count");
+            if !count.is_empty() {
+                return format!("Checking if left and right are the same (whole audio tracks): video {} of {}, {:.0}%. Start is possible when it is done.", get("file_number"), count, percent);
+            }
+            return format!("Checking if left and right are the same (whole audio track): {:.0}%. Start is possible when it is done.", percent);
+        }
+        get("text")
+    }
+}
+
+// Rows of the Settings popup: Theme, Borders, Encoder
+pub const SETTINGS_ROWS: usize = 3;
+
+fn gpu_kind_text(kind: &str) -> &str {
+    match kind {
+        "nvenc" => "NVENC",
+        "qsv" => "QSV",
+        _ => "VAAPI",
+    }
+}
+
+// "1 video", "2 videos"
+fn video_count_text(count: usize) -> String {
+    if count == 1 { "1 video".to_string() } else { format!("{} videos", count) }
 }
 
 // h:mm:ss, e.g. 1:05:09

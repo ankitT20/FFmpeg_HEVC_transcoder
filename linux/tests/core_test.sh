@@ -122,6 +122,165 @@ dry_run_tests() {
     check "unknown --audio choice is refused (exit 2)" "$?" "2"
 }
 
+# ---- 1b. dry-run commands of the other modes (WhatsApp 180 MB, Speed up, All in one), compared with the Windows commands ----
+
+# All "command=" lines of a dry run (one line per ffmpeg run)
+dry_run_commands() { "$CORE" encode "$@" --dry-run 2>/dev/null | grep '^command=' | cut -d= -f2-; }
+
+# A command as the core prints it: every argument quoted with printf %q
+quoted() { printf '%q ' "$@"; }
+
+mode_dry_run_tests() {
+    local IN="$WORK/sdr.mp4" HDR="$WORK/hdr10.mp4" OUT HDR_OUT
+    local START=(ffmpeg -hide_banner -nostdin -nostats -progress pipe:1)
+    local TM="zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
+    local MONO="aresample=ochl=mono:rematrix_maxval=1"
+    rm -f "$WORK/sdr_output.mp4" "$WORK/hdr10_output.mp4" "$WORK/temp.mp4"
+    OUT="$WORK/sdr_output.mp4"
+    HDR_OUT="$WORK/hdr10_output.mp4"
+
+    # sdr.mp4 is 4 s: 1440000 / 4 = 360000 kbit/s, minus the audio: 96 (Opus 96k stereo) or 64 (Opus 64k mono)
+    check "whatsapp: 2 passes, Opus 96k stereo" "$(dry_run_commands --mode whatsapp "$IN")" \
+        "$(quoted "${START[@]}" -y -i "$IN" -c:v libx265 -b:v 359904k -preset medium -pix_fmt yuv420p -x265-params pass=1 -an -f null /dev/null)
+$(quoted "${START[@]}" -n -i "$IN" -c:v libx265 -b:v 359904k -preset medium -pix_fmt yuv420p -x265-params pass=2 -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "whatsapp: --mono yes = Opus 64k mono, slow" "$(dry_run_commands --mode whatsapp --mono yes --preset slow "$IN")" \
+        "$(quoted "${START[@]}" -y -i "$IN" -c:v libx265 -b:v 359936k -preset slow -pix_fmt yuv420p -x265-params pass=1 -an -f null /dev/null)
+$(quoted "${START[@]}" -n -i "$IN" -c:v libx265 -b:v 359936k -preset slow -pix_fmt yuv420p -x265-params pass=2 -c:a libopus -b:a 64k -af "$MONO" -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "whatsapp: without audio, the quality option is not used" "$(dry_run_commands --mode whatsapp --audio none --quality low "$IN")" \
+        "$(quoted "${START[@]}" -y -i "$IN" -c:v libx265 -b:v 360000k -preset medium -pix_fmt yuv420p -x265-params pass=1 -an -f null /dev/null)
+$(quoted "${START[@]}" -n -i "$IN" -c:v libx265 -b:v 360000k -preset medium -pix_fmt yuv420p -x265-params pass=2 -an -tag:v hvc1 -movflags +faststart "$OUT")"
+    # SVT-AV1 takes at most 100000 kbit/s, so the 4 s video gets 100000k instead of 359904k
+    check "whatsapp: AV1 2-pass (-pass 1 / -pass 2, no hvc1 tag)" "$(dry_run_commands --mode whatsapp --codec av1 "$IN")" \
+        "$(quoted "${START[@]}" -y -i "$IN" -c:v libsvtav1 -b:v 100000k -preset 6 -pix_fmt yuv420p -svtav1-params tune=0:keyint=5s -pass 1 -an -f null /dev/null)
+$(quoted "${START[@]}" -n -i "$IN" -c:v libsvtav1 -b:v 100000k -preset 6 -pix_fmt yuv420p -svtav1-params tune=0:keyint=5s -pass 2 -c:a libopus -b:a 96k -movflags +faststart "$OUT")"
+    # hdr10.mp4 is 3 s, no audio: 1440000 / 3 = 480000
+    check "whatsapp: HDR tonemap + VFR cap 30" "$(dry_run_commands --mode whatsapp --hdr tonemap --fps vfr30 "$HDR")" \
+        "$(quoted "${START[@]}" -y -i "$HDR" -c:v libx265 -b:v 480000k -preset medium -pix_fmt yuv420p -vf "$TM,fps=30,mpdecimate=hi=0:lo=0:frac=0" -fps_mode vfr -x265-params pass=1 -an -f null /dev/null)
+$(quoted "${START[@]}" -n -i "$HDR" -c:v libx265 -b:v 480000k -preset medium -pix_fmt yuv420p -vf "$TM,fps=30,mpdecimate=hi=0:lo=0:frac=0" -fps_mode vfr -x265-params pass=2 -an -tag:v hvc1 -movflags +faststart "$HDR_OUT")"
+    check "whatsapp: HDR keep = 10-bit" "$(dry_run_commands --mode whatsapp "$HDR" | head -n 1)" \
+        "$(quoted "${START[@]}" -y -i "$HDR" -c:v libx265 -b:v 480000k -preset medium -pix_fmt yuv420p10le -x265-params pass=1 -an -f null /dev/null)"
+
+    check "speedup 3x: setpts + atempo=1.5,atempo=2" "$(dry_run_commands --mode speedup --ratio 3 "$IN")" \
+        "$(quoted "${START[@]}" -n -i "$IN" -filter_complex "[0:v]setpts=PTS/3[v];[0:a]atempo=1.5,atempo=2[a]" -map "[v]" -map "[a]" -vcodec libx265 -crf 28 -preset medium -pix_fmt yuv420p -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "speedup 6.5x mono: the mix-down goes after atempo" "$(dry_run_commands --mode speedup --ratio 6.5 --audio opus-32 --mono yes --quality low "$IN")" \
+        "$(quoted "${START[@]}" -n -i "$IN" -filter_complex "[0:v]setpts=PTS/6.5[v];[0:a]atempo=1.625,atempo=2,atempo=2,$MONO[a]" -map "[v]" -map "[a]" -vcodec libx265 -crf 35 -preset medium -pix_fmt yuv420p -c:a libopus -b:a 32k -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "speedup 7x: without audio" "$(dry_run_commands --mode speedup --ratio 7 "$IN")" \
+        "$(quoted "${START[@]}" -n -i "$IN" -filter:v setpts=PTS/7 -vcodec libx265 -crf 28 -preset medium -pix_fmt yuv420p -an -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "speedup 1.25x of 5.1: stereo mix-down after atempo" "$(dry_run_commands --mode speedup --ratio 1.25 "$WORK/surround.mp4")" \
+        "$(quoted "${START[@]}" -n -i "$WORK/surround.mp4" -filter_complex "[0:v]setpts=PTS/1.25[v];[0:a]atempo=1.25,aresample=ochl=stereo:rematrix_maxval=1[a]" -map "[v]" -map "[a]" -vcodec libx265 -crf 28 -preset medium -pix_fmt yuv420p -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$WORK/surround_output.mp4")"
+    check "speedup 2x AV1 HDR tonemap + VFR cap 30" "$(dry_run_commands --mode speedup --codec av1 --hdr tonemap --fps vfr30 "$HDR")" \
+        "$(quoted "${START[@]}" -n -i "$HDR" -filter:v "setpts=PTS/2,$TM,fps=30,mpdecimate=hi=0:lo=0:frac=0" -c:v libsvtav1 -crf 35 -preset 6 -pix_fmt yuv420p -svtav1-params tune=0:keyint=5s -fps_mode vfr -an -movflags +faststart "$HDR_OUT")"
+    check "allinone: step 1 = speed-up into temp.mp4 in the output folder" "$(dry_run_commands --mode allinone --ratio 2.5 "$IN")" \
+        "$(quoted "${START[@]}" -n -i "$IN" -filter_complex "[0:v]setpts=PTS/2.5[v];[0:a]atempo=1.25,atempo=2[a]" -map "[v]" -map "[a]" -vcodec libx265 -crf 28 -preset medium -pix_fmt yuv420p -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$WORK/temp.mp4")"
+
+    "$CORE" encode --mode speedup --audio untouched --dry-run "$IN" >/dev/null 2>&1
+    check "speedup with untouched audio is refused (exit 2)" "$?" "2"
+    "$CORE" encode --mode allinone --quality lossless --dry-run "$IN" >/dev/null 2>&1
+    check "lossless outside reduce is refused (exit 2)" "$?" "2"
+    "$CORE" encode --mode speedup --ratio 2.1 --dry-run "$IN" >/dev/null 2>&1
+    check "a ratio not in the list is refused (exit 2)" "$?" "2"
+    "$CORE" encode --mode turbo --dry-run "$IN" >/dev/null 2>&1
+    check "an unknown mode is refused (exit 2)" "$?" "2"
+}
+
+# 2-pass statistics files the core must delete after a 2-pass (it runs ffmpeg in the output folder)
+stats_files_left() { find "$1" -maxdepth 1 \( -name 'x265_2pass.log*' -o -name 'ffmpeg2pass-*' \) -printf '%f ' ; }
+
+mode_encode_tests() {
+    local out result
+    result="$("$CORE" encode --mode whatsapp "$WORK/sdr.mp4" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "whatsapp: result" "$(value_of result <<<"$result")" "done"
+    check "whatsapp: hevc hvc1 + opus 2ch" "$(probe_stream v:0 codec_name,codec_tag_string "$out"),$(probe_stream a:0 codec_name,channels "$out")" "hevc,hvc1,opus,2"
+    check "whatsapp: 2 steps (pass 1, pass 2)" "$(grep -c '^step=2-pass to 180MB, pass [12] of 2 (CPU)$' <<<"$result")" "2"
+    check "whatsapp: statistics files deleted" "$(stats_files_left "$WORK")" ""
+    rm -f -- "$out"
+
+    result="$("$CORE" encode --mode whatsapp --codec av1 --mono yes "$WORK/sdr.mp4" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "whatsapp AV1: av1 + opus 1ch" "$(probe_stream v:0 codec_name "$out"),$(probe_stream a:0 codec_name,channels "$out")" "av1,opus,1"
+    check "whatsapp AV1: statistics file deleted" "$(stats_files_left "$WORK")" ""
+    rm -f -- "$out"
+
+    result="$("$CORE" encode --mode speedup --ratio 2 "$WORK/sdr.mp4" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    # 120 frames at 30 fps sped up 2x and written at 30 fps: about 61 frames, the last ends at about 2.07 s
+    check "speedup 2x: video stream 4 s -> about 2 s (+-0.1)" "$(probe_stream v:0 duration "$out" | awk '{ print ($1 > 1.9 && $1 < 2.1) ? "yes" : $1 }')" "yes"
+    check "speedup 2x: hevc + opus" "$(probe_stream v:0 codec_name "$out"),$(probe_stream a:0 codec_name "$out")" "hevc,opus"
+    rm -f -- "$out"
+
+    result="$("$CORE" encode --mode speedup --ratio 10 "$WORK/sdr.mp4" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "speedup 10x: no audio stream" "$(probe_stream a:0 codec_name "$out")" ""
+    rm -f -- "$out"
+
+    result="$("$CORE" encode --mode allinone --ratio 2 "$WORK/sdr.mp4" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "allinone (small): result" "$(value_of result <<<"$result")" "done"
+    grep -q '^note=The Speed-up video is already under 180MB' <<<"$result" && pass "allinone (small): the speed-up is the output" || fail "allinone (small): the speed-up is the output"
+    [ -s "$out" ] && [ ! -e "$WORK/temp.mp4" ] && pass "allinone (small): output there, temp.mp4 gone" || fail "allinone (small): output there, temp.mp4 gone"
+    rm -f -- "$out"
+
+    # Cancel in pass 1 of a 2-pass: exit 130, no output, statistics files deleted
+    "$CORE" encode --mode whatsapp --preset slow "$WORK/long.mp4" > "$WORK/cancel2.txt" 2>/dev/null &
+    local corePid=$!
+    for _ in $(seq 1 100); do grep -q '^out_time_us=[1-9]' "$WORK/cancel2.txt" 2>/dev/null && break; sleep 0.1; done
+    kill -TERM "$corePid"
+    wait "$corePid"
+    check "whatsapp cancel: exit code 130" "$?" "130"
+    [ ! -e "$(value_of output < "$WORK/cancel2.txt")" ] && pass "whatsapp cancel: no output" || fail "whatsapp cancel: no output"
+    check "whatsapp cancel: statistics files deleted" "$(stats_files_left "$WORK")" ""
+}
+
+# ---- GPU paths: the commands (any machine) and the fallback to the CPU (a machine without NVENC) ----
+gpu_tests() {
+    local IN="$WORK/sdr.mp4" HDR="$WORK/hdr10.mp4" OUT="$WORK/sdr_output.mp4" HDR_OUT="$WORK/hdr10_output.mp4" result out
+    local START=(ffmpeg -hide_banner -nostdin -nostats -progress pipe:1)
+    local CUDA=(-hwaccel cuda -hwaccel_output_format cuda -i)
+    local TM="zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
+    rm -f "$OUT" "$HDR_OUT" "$WORK/temp.mp4"
+    check "gpu nvenc: full GPU command, then the CPU command (fallback)" "$(dry_run_commands --gpu nvenc "$IN")" \
+        "$(quoted "${START[@]}" -n "${CUDA[@]}" "$IN" -vf scale_cuda=format=nv12 -c:v hevc_nvenc -preset:v p4 -rc:v vbr -cq:v 29 -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$OUT")
+$(quoted "${START[@]}" -n -i "$IN" -vcodec libx265 -crf 28 -preset medium -pix_fmt yuv420p -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "gpu qsv: CRF 51 + 1 is kept at 51, slow = veryslow" "$(dry_run_commands --gpu qsv --quality 51 --preset slow --audio none "$IN" | head -n 1)" \
+        "$(quoted "${START[@]}" -n -hwaccel qsv -hwaccel_output_format qsv -i "$IN" -vf vpp_qsv=format=nv12 -c:v hevc_qsv -global_quality:v 51 -preset:v veryslow -an -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "gpu vaapi AV1: CQP, quantizer index 4 x (35 + 1)" "$(dry_run_commands --gpu vaapi --codec av1 --audio none "$IN" | head -n 1)" \
+        "$(quoted "${START[@]}" -n -init_hw_device vaapi=va:/dev/dri/renderD128 -filter_hw_device va -hwaccel vaapi -hwaccel_device va -hwaccel_output_format vaapi -i "$IN" -vf scale_vaapi=format=nv12 -c:v av1_vaapi -rc_mode:v CQP -global_quality:v 144 -an -movflags +faststart "$OUT")"
+    check "gpu nvenc AV1 slow: cq 36, p7" "$(dry_run_commands --gpu nvenc --codec av1 --preset slow --audio none "$IN" | head -n 1)" \
+        "$(quoted "${START[@]}" -n "${CUDA[@]}" "$IN" -vf scale_cuda=format=nv12 -c:v av1_nvenc -preset:v p7 -rc:v vbr -cq:v 36 -an -movflags +faststart "$OUT")"
+    check "gpu nvenc HDR tonemap + VFR cap 30: CPU tone mapping, no B-frames" "$(dry_run_commands --gpu nvenc --hdr tonemap --fps vfr30 "$HDR" | head -n 1)" \
+        "$(quoted "${START[@]}" -n "${CUDA[@]}" "$HDR" -vf "scale_cuda=format=p010,hwdownload,format=p010,$TM,fps=30,mpdecimate=hi=0:lo=0:frac=0" -c:v hevc_nvenc -preset:v p4 -rc:v vbr -cq:v 29 -bf:v 0 -fps_mode vfr -an -tag:v hvc1 -movflags +faststart "$HDR_OUT")"
+    check "gpu qsv HDR keep + VFR: 10-bit, VFR filter on the CPU" "$(dry_run_commands --gpu qsv --fps vfr "$HDR" | head -n 1)" \
+        "$(quoted "${START[@]}" -n -hwaccel qsv -hwaccel_output_format qsv -i "$HDR" -vf "vpp_qsv=format=p010,hwdownload,format=p010,mpdecimate=hi=0:lo=0:frac=0,format=p010" -c:v hevc_qsv -global_quality:v 29 -preset:v medium -profile:v main10 -bf:v 0 -fps_mode vfr -an -tag:v hvc1 -movflags +faststart "$HDR_OUT")"
+    check "gpu vaapi HDR tonemap on the GPU" "$(dry_run_commands --gpu vaapi --hdr tonemap "$HDR" | head -n 1 | grep -o 'tonemap_vaapi=[^ ]*')" \
+        "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709\\,sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA\\,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
+    check "gpu nvenc speedup 2x: setpts on the GPU frames" "$(dry_run_commands --gpu nvenc --mode speedup "$IN" | head -n 1)" \
+        "$(quoted "${START[@]}" -n "${CUDA[@]}" "$IN" -filter_complex "[0:v]setpts=PTS/2,scale_cuda=format=nv12[v];[0:a]atempo=2[a]" -map "[v]" -map "[a]" -c:v hevc_nvenc -preset:v p4 -rc:v vbr -cq:v 29 -c:a libopus -b:a 96k -tag:v hvc1 -movflags +faststart "$OUT")"
+    check "gpu nvenc allinone: step 1 on the GPU into temp.mp4" "$(dry_run_commands --gpu nvenc --mode allinone --ratio 7 "$IN" | head -n 1)" \
+        "$(quoted "${START[@]}" -n "${CUDA[@]}" "$IN" -filter:v setpts=PTS/7,scale_cuda=format=nv12 -c:v hevc_nvenc -preset:v p4 -rc:v vbr -cq:v 29 -an -tag:v hvc1 -movflags +faststart "$WORK/temp.mp4")"
+    check "gpu + whatsapp: CPU only (2 commands, libx265)" "$(dry_run_commands --gpu nvenc --mode whatsapp "$IN" | grep -c libx265)" "2"
+    result="$("$CORE" encode --gpu nvenc --quality lossless --dry-run "$IN" 2>/dev/null)"
+    check "gpu + lossless: CPU only, with a note" "$(grep -c '^command=' <<<"$result"),$(value_of note <<<"$result")" "1,Lossless runs on the CPU only (libx265, every frame bit-identical)."
+    ffmpeg -v error -y -f lavfi -i testsrc2=s=320x240:r=30:d=2 -c:v mpeg4 "$WORK/mpeg4.avi"
+    result="$("$CORE" encode --gpu nvenc --dry-run "$WORK/mpeg4.avi" 2>/dev/null)"
+    check "gpu + MPEG-4 video: CPU only, with a note" "$(grep -c '^command=' <<<"$result"),$(value_of note <<<"$result")" \
+        "1,GPU decoding is only used for H.264, HEVC, MPEG-2, VP9 and AV1 video. This video is mpeg4, using full software transcode (libx265)."
+    "$CORE" encode --gpu cuda --dry-run "$IN" >/dev/null 2>&1
+    check "an unknown --gpu is refused (exit 2)" "$?" "2"
+
+    # Real encode: on a machine without NVENC the GPU encode fails and the same encode runs on the CPU
+    result="$("$CORE" encode --gpu nvenc "$IN" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "gpu nvenc encode: result" "$(value_of result <<<"$result")" "done"
+    check "gpu nvenc encode: hevc hvc1" "$(probe_stream v:0 codec_name,codec_tag_string "$out")" "hevc,hvc1"
+    if [ -z "$("$CORE" gpu-detect | value_of gpu_kind)" ]; then
+        check "no GPU: fallback note and CPU step" "$(grep -c -e '^note=GPU encode failed (ffmpeg exit code' -e '^step=Reduce quality (video on the CPU, the GPU encode failed)$' <<<"$result")" "2"
+    else
+        check "GPU: no fallback" "$(grep -c '^note=GPU encode' <<<"$result")" "0"
+    fi
+    rm -f -- "$out" "$WORK/mpeg4.avi"
+}
+
 # ---- left/right check ----
 check_audio_tests() {
     local result
@@ -222,7 +381,10 @@ real_encode_tests() {
 
 make_test_videos
 dry_run_tests
+mode_dry_run_tests
 check_audio_tests
 real_encode_tests
+mode_encode_tests
+gpu_tests
 echo "failures: $FAILURES"
 [ "$FAILURES" -eq 0 ]
