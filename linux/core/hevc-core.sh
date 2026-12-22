@@ -82,7 +82,7 @@
 
 set -u
 
-CORE_VERSION="0.2.0"
+CORE_VERSION="0.3.0"
 
 # FFmpeg installed by install.sh (static BtbN build) is used first, else the ffmpeg in PATH
 FFMPEG_DIR="${HEVC_FFMPEG_DIR:-$HOME/.local/share/hevc-transcoder/ffmpeg/bin}"

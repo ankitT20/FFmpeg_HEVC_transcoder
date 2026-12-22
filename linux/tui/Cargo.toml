@@ -1,6 +1,6 @@
 [package]
 name = "hevc-transcoder"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Terminal user interface of the HEVC Transcoder for Linux (the work is done by core/hevc-core.sh)"
 license = "MIT"
