@@ -485,16 +485,17 @@
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
                     <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="20" Text="&#xE714;" Foreground="{DynamicResource ToggleButtonOnColor}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <TextBlock Text="HEVC Transcoder" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="HEVC Transcoder" FontSize="16" FontWeight="SemiBold"/>
+                        <TextBlock Text="Output is always .mp4" FontSize="11" Opacity="0.7"/>
+                    </StackPanel>
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <ToggleButton Name="ModeReduceTab"   Style="{StaticResource TabToggleButton}" Content="Reduce quality"/>
+                    <ToggleButton Name="ModeReduceTab"   Style="{StaticResource TabToggleButton}" Content="Reduce File Size"/>
+                    <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Reduce with Speed Up"/>
                     <ToggleButton Name="ModeWhatsAppTab" Style="{StaticResource TabToggleButton}" Content="WhatsApp 180MB"/>
-                    <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Speed up"/>
-                    <ToggleButton Name="ModeAllInOneTab" Style="{StaticResource TabToggleButton}" Content="All in one"/>
                     <ToggleButton Name="ModeMergeTab"    Style="{StaticResource TabToggleButton}" Content="Merge Library"/>
-                    <ToggleButton Name="ModeAv1Tab"      Style="{StaticResource TabToggleButton}" Content="AV1 CPU (Beta)"/>
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -515,7 +516,7 @@
                             <StackPanel>
                                 <TextBlock Text="Encoder" Style="{StaticResource FieldLabel}" Margin="8,4,0,2"/>
                                 <MenuItem Name="EncoderAutoMenuItem" Header="Auto: Intel GPU, with CPU fallback" IsCheckable="True"/>
-                                <MenuItem Name="EncoderCpuMenuItem"  Header="CPU only (libx265)" IsCheckable="True"/>
+                                <MenuItem Name="EncoderCpuMenuItem"  Header="CPU only" IsCheckable="True"/>
                                 <Separator/>
                                 <MenuItem Name="RememberMenuItem" Header="Remember my choices" IsCheckable="True"
                                           ToolTip="Saves the output folder and the last used options in %AppData%\HEVCTranscoder\settings.json. Theme, encoder and this setting are always saved there."/>
@@ -604,6 +605,18 @@
                         <TextBlock Text="OPTIONS" Style="{StaticResource SectionTitle}"/>
                         <TextBlock Name="ModeDescriptionText" Style="{StaticResource MutedText}" Margin="2,0,0,12"/>
                         <WrapPanel Name="OptionsPanel">
+                            <StackPanel Name="WhatsAppModeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Mode" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="WhatsAppModeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="TargetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Target size of the output file in MB (1 MB = 1,000,000 bytes)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Name="TargetBox" Text="180"/>
+                            </StackPanel>
+                            <StackPanel Name="CodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Codec" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="CodecCombo"/>
+                            </StackPanel>
                             <StackPanel Name="RatioField" Style="{StaticResource Field}">
                                 <TextBlock Text="Speed up ratio" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="RatioCombo"/>
@@ -623,6 +636,10 @@
                             <StackPanel Name="PresetField" Style="{StaticResource Field}">
                                 <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="PresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="ResolutionField" Style="{StaticResource Field}">
+                                <TextBlock Text="Resolution" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="ResolutionCombo"/>
                             </StackPanel>
                             <StackPanel Name="FpsField" Style="{StaticResource Field}">
                                 <TextBlock Name="FpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>
@@ -673,7 +690,7 @@
                     <StackPanel>
                         <TextBlock Text="INPUT LIBRARY" Style="{StaticResource SectionTitle}"/>
                         <TextBlock Style="{StaticResource MutedText}" Margin="2,0,0,10"
-                                   Text="All videos of a folder and its subfolders, in human order (1. 2. ... 9. 10., not machine order), merged into 8-bit HEVC: one file, or one file per top-level folder, with a chapter for every video and the subtitles."/>
+                                   Text="All videos of a folder and its subfolders, in human order (1. 2. ... 9. 10., not machine order), merged into 8-bit HEVC or AV1: one file, or one file per top-level folder, with a chapter for every video and the subtitles."/>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -738,6 +755,10 @@
                                 <TextBlock Text="Merge mode" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergeModeCombo"/>
                             </StackPanel>
+                            <StackPanel Name="MergeCodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Codec" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeCodecCombo"/>
+                            </StackPanel>
                             <StackPanel Name="MergeOutputField" Style="{StaticResource Field}">
                                 <TextBlock Text="Output" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergeOutputCombo"/>
@@ -761,6 +782,10 @@
                             <StackPanel Name="MergePresetField" Style="{StaticResource Field}">
                                 <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergePresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeResolutionField" Style="{StaticResource Field}">
+                                <TextBlock Text="Resolution (the most common size of the videos)" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeResolutionCombo"/>
                             </StackPanel>
                             <StackPanel Name="MergeFpsField" Style="{StaticResource Field}">
                                 <TextBlock Name="MergeFpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>

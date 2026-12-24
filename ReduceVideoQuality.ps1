@@ -194,10 +194,17 @@ function Get-VideoCodecName {
     return $codecName
 }
 
+# Returns $true if the Intel GPU decodes this video codec (tested): full QSV transcode.
+# For other video (e.g. MPEG-4/DivX/Xvid, WMV, ProRes) "-hwaccel qsv" wrote no frames or hung in tests, so the CPU decodes it
+# (without -hwaccel) and the GPU encodes it
+function Test-GpuDecodesCodec {
+    param (
+        [string]$videoCodec
+    )
+    return ($videoCodec -in @("h264", "hevc", "mpeg2video", "vp9", "av1"))
+}
+
 # Decides if the GPU is used, asks "Prefer {Name}? (Y/n)" only in the edge cases of Get-IntelGpu
-# The GPU is only used for video the Intel GPU decodes: h264, hevc, mpeg2video, vp9, av1 (tested).
-# For other video (e.g. MPEG-4/DivX/Xvid, WMV, ProRes) ffmpeg decodes on the CPU and sends the frames to the GPU,
-# which in tests dropped every frame or hung, so these use the full software transcode
 function Get-UseGpu {
     param (
         [hashtable]$gpu,
@@ -207,9 +214,8 @@ function Get-UseGpu {
         return $false
     }
     $videoCodec = Get-VideoCodecName -filename $filename
-    if ($videoCodec -notin @("h264", "hevc", "mpeg2video", "vp9", "av1")) {
-        Write-Host "GPU decoding is only used for H.264, HEVC, MPEG-2, VP9 and AV1 video. This video is $videoCodec, using full software transcode (libx265)."
-        return $false
+    if (-not (Test-GpuDecodesCodec -videoCodec $videoCodec)) {
+        Write-Host "The GPU does not decode $videoCodec video: the CPU decodes it, the GPU encodes it (hevc_qsv)."
     }
     if (-not $gpu.Ask) {
         return $true
@@ -874,13 +880,14 @@ function Get-Preset {
 
 # Input options
 #   GPU: -hwaccel qsv -hwaccel_output_format qsv = decode on the GPU and keep the frames in GPU memory (full QSV transcode)
-#   CPU: decode on the CPU (full software transcode)
+#   CPU, or cpuDecode: decode on the CPU
 function Get-InputArgs {
     param (
         [bool]$useGpu,
-        [string]$filename
+        [string]$filename,
+        [bool]$cpuDecode = $false
     )
-    if ($useGpu) {
+    if ($useGpu -and -not $cpuDecode) {
         return "-hwaccel qsv -hwaccel_output_format qsv -i `"$filename`""
     }
     return "-i `"$filename`""
@@ -892,30 +899,40 @@ function Get-InputArgs {
 #        vpp_qsv=tonemap=1:...  = tone mapping HDR to SDR (BT.709 colours) on the GPU, output 8-bit
 #        "VFR cap" (fps + mpdecimate) cannot run on GPU frames, so hwdownload first copies the frames to normal memory,
 #        and format=nv12/p010 after it gives the encoder the pixel format it needs
+#   $scale = @{ Gpu = "W:H"; Cpu = "W:H" }: the new size of the picture for the GPU and the CPU filters, "" = the size stays
 #   CPU: 8-bit / 10-bit is done by -pix_fmt in Get-VideoEncoderArgs
 #        zscale + tonemap = tone mapping HDR to SDR (BT.709 colours), "hable" curve
+#   GPU with cpuDecode: the CPU filters, then format=nv12/p010, the pixel format hevc_qsv takes from normal memory
 #   Tone mapping also deletes the HDR metadata (mastering display, content light level), so the SDR file is not marked as HDR
 function Get-VideoFilter {
     param (
         [bool]$useGpu,
         [string]$hdrMode,
         [string]$speedUpFilter,
-        [string]$fpsFilter
+        [string]$fpsFilter,
+        [bool]$cpuDecode = $false,
+        [hashtable]$scale
     )
+    $gpuFilters = $useGpu -and -not $cpuDecode
     $filters = @()
+    $gpuSize = ""
+    if ($gpuFilters -and $scale.Gpu) {
+        $gpuSize = "w=$($scale.Gpu.Replace(':', ':h=')):"
+    } elseif (-not $gpuFilters -and $scale.Cpu) {
+        $filters += "scale=$($scale.Cpu)"
+    }
     if ($speedUpFilter) {
         $filters += $speedUpFilter
     }
-    if ($useGpu) {
-        if ($hdrMode -eq "keep") {
-            $gpuPixelFormat = "p010"
-            $filters += "vpp_qsv=format=p010"
-        } elseif ($hdrMode -eq "tonemap") {
-            $gpuPixelFormat = "nv12"
-            $filters += "vpp_qsv=tonemap=1:format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
+    $gpuPixelFormat = "nv12"
+    if ($hdrMode -eq "keep") {
+        $gpuPixelFormat = "p010"
+    }
+    if ($gpuFilters) {
+        if ($hdrMode -eq "tonemap") {
+            $filters += "vpp_qsv=${gpuSize}tonemap=1:format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
         } else {
-            $gpuPixelFormat = "nv12"
-            $filters += "vpp_qsv=format=nv12"
+            $filters += "vpp_qsv=${gpuSize}format=$gpuPixelFormat"
         }
     } elseif ($hdrMode -eq "tonemap") {
         $filters += "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
@@ -924,15 +941,74 @@ function Get-VideoFilter {
         $filters += "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
     }
     if ($fpsFilter) {
-        if ($useGpu) {
+        if ($gpuFilters) {
             $filters += "hwdownload,format=$gpuPixelFormat"
-            $filters += $fpsFilter
-            $filters += "format=$gpuPixelFormat"
-        } else {
-            $filters += $fpsFilter
         }
+        $filters += $fpsFilter
+    }
+    if ($useGpu -and ($cpuDecode -or $fpsFilter)) {
+        $filters += "format=$gpuPixelFormat"
     }
     return ($filters -join ",")
+}
+
+# The name of the video encoder for a codec ("av1", else HEVC), on the GPU or the CPU
+function Get-VideoEncoderName {
+    param (
+        [bool]$useGpu,
+        [string]$codec
+    )
+    if ($codec -eq "av1") {
+        if ($useGpu) { return "av1_qsv" } else { return "libsvtav1" }
+    }
+    if ($useGpu) { return "hevc_qsv" } else { return "libx265" }
+}
+
+# The MP4 tag option: hvc1 for HEVC (Apple devices and WhatsApp need it); ffmpeg writes AV1 with its standard tag "av01"
+function Get-VideoTagArgs {
+    param (
+        [string]$codec
+    )
+    if ($codec -eq "av1") {
+        return ""
+    }
+    return "-tag:v hvc1"
+}
+
+# Settings of SVT-AV1 (libsvtav1, AV1 on the CPU) for a video of this size and frame rate ("N/D"):
+#   Preset  = 0 (slowest, smallest file) to 13 (fastest); medium = 6, slow = 4 (SVT-AV1 documentation: 4 to 6 = balance of
+#             file size and time); above 21012480 pixels (8K) SVT-AV1 stops with preset 4, so slow = 5 there
+#   Params  = tune=0: tuned for visual quality (the default tune=1 is tuned for the PSNR measure)
+#             keyint=5s: a keyframe every 5 seconds (without it one every 5 to 16 seconds, so seeking is slow)
+#   FpsArgs = SVT-AV1 stops above 240 fps (slow motion; browser recordings, their uneven frame times count as 1000 fps):
+#             quality (CRF): the encoder is told 240 fps in Params, every frame keeps its time
+#             2-pass: -fpsmax 240, because a wrong frame rate would miss the target size (not possible with -fps_mode vfr)
+function Get-SvtAv1Settings {
+    param (
+        [long]$width,
+        [long]$height,
+        [string]$frameRate,
+        [string]$preset,
+        [hashtable]$fps,
+        [bool]$twoPass
+    )
+    $settings = @{ Preset = 6; Params = "tune=0:keyint=5s"; FpsArgs = "" }
+    if ($preset -eq "slow") {
+        $settings.Preset = 4
+        if ($width * $height -gt 21012480) {
+            $settings.Preset = 5
+        }
+    }
+    # The other FPS choices already make 60 fps or less
+    $sourceFrameRate = ($fps.Args -eq "") -or ($fps.Filter -like "mpdecimate*")
+    if ($sourceFrameRate -and $frameRate -match "^(\d+)/(\d+)$" -and [long]$matches[1] -gt 240 * [long]$matches[2]) {
+        if ($twoPass -and $fps.Args -eq "") {
+            $settings.FpsArgs = "-fpsmax 240"
+        } else {
+            $settings.Params += ":fps-num=240:fps-denom=1"
+        }
+    }
+    return $settings
 }
 
 # Video encoder options, same quality and preset on GPU and CPU
@@ -945,14 +1021,19 @@ function Get-VideoFilter {
 #        frame rate, with uneven frame gaps they go backwards and ffmpeg moves frames to other times
 #        ("Non-monotonic DTS"); without B-frames every frame keeps its exact timestamp
 #   CPU: libx265, -pix_fmt from Get-CpuPixelFormat (8-bit, or 10-bit when HDR is kept)
+#   codec "av1": av1_qsv with the same options (no profile, it follows the pixel format), or libsvtav1 with
+#   svt = Get-SvtAv1Settings; CRF 0 to 63 on the CPU
 function Get-VideoEncoderArgs {
     param (
         [bool]$useGpu,
         [string]$hdrMode,
         [int]$crf,
         [string]$preset,
-        [bool]$vfr
+        [bool]$vfr,
+        [string]$codec = "hevc",
+        [hashtable]$svt
     )
+    $encoder = Get-VideoEncoderName -useGpu $useGpu -codec $codec
     if ($useGpu) {
         $globalQuality = [math]::Min($crf + 1, 51)
         if ($preset -eq "slow") {
@@ -960,9 +1041,9 @@ function Get-VideoEncoderArgs {
         } else {
             $gpuPreset = $preset
         }
-        $gpuArgs = "-vcodec hevc_qsv -global_quality:v $globalQuality -preset $gpuPreset"
-        if ($hdrMode -eq "keep") {
-            $gpuArgs = "-vcodec hevc_qsv -profile:v main10 -global_quality:v $globalQuality -preset $gpuPreset"
+        $gpuArgs = "-vcodec $encoder -global_quality:v $globalQuality -preset $gpuPreset"
+        if ($hdrMode -eq "keep" -and $codec -ne "av1") {
+            $gpuArgs = "-vcodec $encoder -profile:v main10 -global_quality:v $globalQuality -preset $gpuPreset"
         }
         if ($vfr) {
             $gpuArgs += " -bf 0"
@@ -970,7 +1051,10 @@ function Get-VideoEncoderArgs {
         return $gpuArgs
     }
     $pixelFormat = Get-CpuPixelFormat -hdrMode $hdrMode
-    return "-vcodec libx265 -crf $crf -preset $preset -pix_fmt $pixelFormat"
+    if ($codec -eq "av1") {
+        return "-vcodec $encoder -crf $crf -preset $($svt.Preset) -pix_fmt $pixelFormat -svtav1-params $($svt.Params)"
+    }
+    return "-vcodec $encoder -crf $crf -preset $preset -pix_fmt $pixelFormat"
 }
 
 # Returns $true if the output file exists and has video frames
@@ -990,26 +1074,35 @@ function Test-OutputHasVideo {
     return $false
 }
 
-# Runs the encode on the GPU (full QSV transcode); if it fails, deletes the unfinished output file
-# and runs the encode on the CPU (full software transcode)
-# "Fails" = ffmpeg exit code is not 0, or the output has no video frames
-# (safety net: in tests, video the Intel GPU cannot decode, e.g. MPEG-4/DivX/Xvid, WMV2, ProRes, gave 0 video frames
-# with exit code 0; Get-UseGpu already sends these to the CPU)
+# Runs the encode, the first way that works:
+#   1. gpuCommand: full QSV transcode ("" if the GPU does not decode the video)
+#   2. gpuEncodeCommand: the CPU decodes, the GPU encodes
+#   3. cpuCommand: full software transcode
+# "Does not work" = ffmpeg exit code is not 0, or the output has no video frames (in tests, video the Intel GPU cannot
+# decode gave 0 video frames with exit code 0). The unfinished output file is deleted before the next way.
 function Invoke-EncodeWithFallback {
     param (
         [bool]$useGpu,
         [string]$gpuCommand,
+        [string]$gpuEncodeCommand,
         [string]$cpuCommand,
         [string]$outputFilename
     )
+    $ways = @()
+    if ($useGpu -and $gpuCommand) {
+        $ways += @{ Command = $gpuCommand; Text = "video on the GPU, full QSV transcode"; Next = "trying again: the CPU decodes, the GPU encodes" }
+    }
     if ($useGpu) {
-        Write-Host "Running command (video on the GPU, full QSV transcode; audio is always on the CPU): $gpuCommand"
-        Invoke-Expression $gpuCommand
+        $ways += @{ Command = $gpuEncodeCommand; Text = "the CPU decodes, the GPU encodes"; Next = "switching to full software transcode (libx265)" }
+    }
+    foreach ($way in $ways) {
+        Write-Host "Running command ($($way.Text); audio is always on the CPU): $($way.Command)"
+        Invoke-Expression $way.Command
         $exitCode = $LASTEXITCODE
         if ($exitCode -ne 0) {
-            Write-Host "GPU encode failed (ffmpeg exit code $exitCode), switching to full software transcode (libx265)."
+            Write-Host "GPU encode failed (ffmpeg exit code $exitCode), $($way.Next)."
         } elseif (-not (Test-OutputHasVideo -outputFilename $outputFilename)) {
-            Write-Host "GPU encode wrote no video frames, switching to full software transcode (libx265)."
+            Write-Host "GPU encode wrote no video frames, $($way.Next)."
         } else {
             return
         }
@@ -1032,18 +1125,23 @@ function Get-ReduceQualityCommand {
         [int]$crf,
         [string]$preset,
         [hashtable]$fps,
-        [string]$audioArgs
+        [string]$audioArgs,
+        [bool]$cpuDecode = $false,
+        [string]$codec = "hevc",
+        [hashtable]$svt,
+        [hashtable]$scale
     )
-    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename
-    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
+    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename -cpuDecode $cpuDecode
+    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter -cpuDecode $cpuDecode -scale $scale
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr") -codec $codec -svt $svt
+    $tagArgs = Get-VideoTagArgs -codec $codec
 
     if ($videoFilter) {
         $filterArgs = "-vf `"$videoFilter`""
     } else {
         $filterArgs = ""
     }
-    return "ffmpeg $inputArgs $filterArgs $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+    return "ffmpeg $inputArgs $filterArgs $encoderArgs $($fps.Args) $audioArgs $tagArgs -movflags +faststart `"$outputFilename`""
 }
 
 # Estimates the size of the lossless video stream in MB, without writing any file (-f null):
@@ -1170,9 +1268,14 @@ function Reduce-VideoQuality {
         Write-Host "Running command: $command"
         Invoke-Expression $command
     } else {
-        $gpuCommand = Get-ReduceQualityCommand -filename $filename -outputFilename $outputFilename -useGpu $true -hdrMode $hdrMode -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-        $cpuCommand = Get-ReduceQualityCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $hdrMode -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-        Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -cpuCommand $cpuCommand -outputFilename $outputFilename
+        $encode = @{ filename = $filename; outputFilename = $outputFilename; hdrMode = $hdrMode; crf = $crf; preset = $preset; fps = $fps; audioArgs = $audioArgs }
+        $gpuCommand = ""
+        if (Test-GpuDecodesCodec -videoCodec (Get-VideoCodecName -filename $filename)) {
+            $gpuCommand = Get-ReduceQualityCommand @encode -useGpu $true
+        }
+        $gpuEncodeCommand = Get-ReduceQualityCommand @encode -useGpu $true -cpuDecode $true
+        $cpuCommand = Get-ReduceQualityCommand @encode -useGpu $false
+        Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -gpuEncodeCommand $gpuEncodeCommand -cpuCommand $cpuCommand -outputFilename $outputFilename
     }
     Write-Host "DONE: output file name is " $outputFilename
 }
@@ -1268,6 +1371,8 @@ function Get-SpeedUpRatio {
 # Audio filter for the speed-up: atempo, chained so that no atempo is above 2
 # (FFmpeg documentation: "tempo greater than 2 will skip some samples rather than blend them in",
 # the fix is to daisy-chain several atempo filters), e.g. 2 = atempo=2, 3 = atempo=1.5,atempo=2, 6.5 = atempo=1.625,atempo=2,atempo=2
+# aresample=first_pts=0: audio that starts later than the video gets silence in front, because atempo speeds up the silence
+# but not a late start time (without it, sound that starts at 1 s would still start at 1 s in a 2x video, not at 0.5 s)
 function Get-AtempoFilter {
     param (
         [double]$ratio
@@ -1278,7 +1383,7 @@ function Get-AtempoFilter {
         $filters += "atempo=2"
         $remainingRatio = $remainingRatio / 2
     }
-    return ((@("atempo=$remainingRatio") + $filters) -join ",")
+    return ((@("aresample=first_pts=0", "atempo=$remainingRatio") + $filters) -join ",")
 }
 
 # Builds the speed-up command (used by option 3 and option 4), GPU or CPU
@@ -1292,17 +1397,22 @@ function Get-SpeedUpCommand {
         [int]$crf,
         [string]$preset,
         [hashtable]$fps,
-        [string]$audioArgs
+        [string]$audioArgs,
+        [bool]$cpuDecode = $false,
+        [string]$codec = "hevc",
+        [hashtable]$svt,
+        [hashtable]$scale
     )
     # setpts=PTS/ratio = new timestamps of the faster video, exact for every ratio
     # (a rounded multiplier like setpts=0.333*PTS for 3x makes the video 0.1% shorter than the audio, 1.2 s for a 1-hour input)
     $speedUpFilter = "setpts=PTS/$ratio"
     $audioFilter = Get-AtempoFilter -ratio $ratio
 
-    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename
+    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename -cpuDecode $cpuDecode
     # The "VFR cap to N" filter goes after setpts, so it caps the frame rate of the sped-up video
-    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $fps.Filter
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
+    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $fps.Filter -cpuDecode $cpuDecode -scale $scale
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr") -codec $codec -svt $svt
+    $tagArgs = Get-VideoTagArgs -codec $codec
 
     if ($audioArgs -ne "-an") {
         # An output stream made by -filter_complex cannot also have -af, so the audio mix-down of $audioArgs goes after atempo
@@ -1310,9 +1420,9 @@ function Get-SpeedUpCommand {
             $audioFilter += ",$($matches[1])"
             $audioArgs = $audioArgs.Replace($matches[0], "")
         }
-        $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]$audioFilter[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+        $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]$audioFilter[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs $tagArgs -movflags +faststart `"$outputFilename`""
     } else {
-        $command = "ffmpeg $inputArgs -filter:v `"$videoFilter`" $encoderArgs $($fps.Args) -an -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+        $command = "ffmpeg $inputArgs -filter:v `"$videoFilter`" $encoderArgs $($fps.Args) -an $tagArgs -movflags +faststart `"$outputFilename`""
     }
     return $command
 }
@@ -1342,9 +1452,14 @@ function SpeedUp-Video {
         $audioArgs = "-an"
     }
 
-    $gpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $true -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-    $cpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-    Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -cpuCommand $cpuCommand -outputFilename $outputFilename
+    $encode = @{ filename = $filename; outputFilename = $outputFilename; hdrMode = $hdrMode; ratio = $ratio; crf = $crf; preset = $preset; fps = $fps; audioArgs = $audioArgs }
+    $gpuCommand = ""
+    if (Test-GpuDecodesCodec -videoCodec (Get-VideoCodecName -filename $filename)) {
+        $gpuCommand = Get-SpeedUpCommand @encode -useGpu $true
+    }
+    $gpuEncodeCommand = Get-SpeedUpCommand @encode -useGpu $true -cpuDecode $true
+    $cpuCommand = Get-SpeedUpCommand @encode -useGpu $false
+    Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -gpuEncodeCommand $gpuEncodeCommand -cpuCommand $cpuCommand -outputFilename $outputFilename
     Write-Host "DONE: Sped-up video saved to $outputFilename"
 }
 
@@ -1376,9 +1491,14 @@ function AllInOne {
         $audioArgs = "-an"
     }
 
-    $gpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $true -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-    $cpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $false -hdrMode $hdrMode -ratio $ratio -crf $crf -preset $preset -fps $fps -audioArgs $audioArgs
-    Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -cpuCommand $cpuCommand -outputFilename $tempFilename
+    $encode = @{ filename = $filename; outputFilename = $tempFilename; hdrMode = $hdrMode; ratio = $ratio; crf = $crf; preset = $preset; fps = $fps; audioArgs = $audioArgs }
+    $gpuCommand = ""
+    if (Test-GpuDecodesCodec -videoCodec (Get-VideoCodecName -filename $filename)) {
+        $gpuCommand = Get-SpeedUpCommand @encode -useGpu $true
+    }
+    $gpuEncodeCommand = Get-SpeedUpCommand @encode -useGpu $true -cpuDecode $true
+    $cpuCommand = Get-SpeedUpCommand @encode -useGpu $false
+    Invoke-EncodeWithFallback -useGpu $useGpu -gpuCommand $gpuCommand -gpuEncodeCommand $gpuEncodeCommand -cpuCommand $cpuCommand -outputFilename $tempFilename
     Write-Host "DONE: Speed-up video"
     
     $fileSizeBytes = (Get-Item -LiteralPath $tempFilename).Length

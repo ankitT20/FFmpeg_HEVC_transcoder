@@ -1,4 +1,4 @@
-// The choices of the tabs with one video (Reduce quality, WhatsApp 180 MB, Speed up, All in one): the same lists, texts
+// The choices of the tabs with one video (Reduce File Size, Reduce with Speed Up, WhatsApp 180MB): the same lists, texts
 // and defaults as the Windows scripts, and how each choice becomes an option of the backend (core/hevc-core.sh --help).
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17,8 +17,8 @@ pub enum Quality {
 }
 
 pub const CODEC_CHOICES: [(&str, Codec); 2] = [
-    ("HEVC (x265)", Codec::Hevc),
-    ("AV1 (SVT-AV1, CPU, slower)", Codec::Av1),
+    ("HEVC (H.265)", Codec::Hevc),
+    ("AV1 (newer: older phones and TVs may not play it)", Codec::Av1),
 ];
 
 // Video quality: HEVC CRF 28 / 32 / 35 (x265), AV1 CRF 35 / 45 / 55 (SVT-AV1); Lossless only for HEVC
@@ -40,9 +40,26 @@ pub fn quality_choices(codec: Codec) -> Vec<(&'static str, Quality)> {
     }
 }
 
-// Speed up and All in one offer Good / Normal / Low only (as the Windows window)
+// Reduce with Speed Up and WhatsApp detailed offer Good / Normal / Low only (as the Windows window)
 pub fn speed_up_quality_choices(codec: Codec) -> Vec<(&'static str, Quality)> {
     quality_choices(codec).into_iter().filter(|choice| matches!(choice.1, Quality::Good | Quality::Normal | Quality::Low)).collect()
+}
+
+// Mode of WhatsApp 180MB (text, --whatsapp-mode of the backend)
+pub const WHATSAPP_MODE_CHOICES: [(&str, &str); 3] = [
+    ("Normal (2-pass to 180MB)", "normal"),
+    ("Detailed (choose speed up, quality and audio, then 180MB)", "detailed"),
+    ("Input File Size (type the target size in MB, 2-pass)", "size"),
+];
+
+// Resolution, asked only for a video above 1080p (--resolution of the backend); the text of the second one starts with the
+// size of the video (App::field_value)
+pub const RESOLUTION_CHOICES: [(&str, &str); 2] = [("Keep original (no change)", "original"), ("to 1080p (default)", "1080p")];
+pub const DEFAULT_RESOLUTION: usize = 1;
+
+// Above 1080p: the shorter side has more than 1080 pixels (same rule as size_1080p in hevc-core.sh)
+pub fn above_1080p(width: &str, height: &str) -> bool {
+    matches!((width.parse::<u32>(), height.parse::<u32>()), (Ok(width), Ok(height)) if width.min(height) > 1080)
 }
 
 // Speed-up ratios, same list as Get-SpeedUpRatioList on Windows (the --ratio values of the backend); default 2x
@@ -51,7 +68,7 @@ pub const RATIO_CHOICES: [&str; 21] = [
 ];
 pub const DEFAULT_RATIO_INDEX: usize = 3;
 
-// Merge library: the questions of Merger.ps1 as lists (same order and texts as the Windows window; "Reduce quality" says
+// Merge Library: the questions of Merger.ps1 as lists (same order and texts as the Windows window; "Reduce quality" says
 // "the chosen quality" instead of "HEVC", because the Codec field can be AV1). (text, --mode of hevc-core.sh merge)
 pub const MERGE_MODE_CHOICES: [(&str, &str); 4] = [
     ("Reduce quality (at the chosen quality, CRF)", "reduce"),
@@ -187,16 +204,18 @@ pub fn audio_rules(mono: bool, voice: bool, allow_untouched: bool) -> (Vec<&'sta
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Input,
-    // Merge library: the library folder, one file or one per top-level folder, the merge mode, the target size, subtitles
+    // Merge Library: the library folder, one file or one per top-level folder, the merge mode, the target size, subtitles
     Library,
     Output,
     PerFolder,
     MergeMode,
+    WhatsappMode,
     Codec,
     Ratio,
     Quality,
     CustomCrf,
     Preset,
+    Resolution,
     Hdr,
     Fps,
     VfrType,
@@ -216,6 +235,7 @@ impl Field {
             Field::Library => "Library",
             Field::PerFolder => "Output files",
             Field::MergeMode => "Merge mode",
+            Field::WhatsappMode => "Mode",
             Field::TargetMb => "Target size MB",
             Field::Subtitles => "Subtitles",
             Field::Output => "Output folder",
@@ -224,6 +244,7 @@ impl Field {
             Field::Quality => "Video quality",
             Field::CustomCrf => "CRF value",
             Field::Preset => "Preset",
+            Field::Resolution => "Resolution",
             Field::Hdr => "HDR",
             Field::Fps => "FPS",
             Field::VfrType => "VFR type",

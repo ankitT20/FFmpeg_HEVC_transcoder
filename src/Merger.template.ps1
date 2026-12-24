@@ -201,14 +201,34 @@ function Get-MostCommonValue {
     return $mostCommon
 }
 
+# The size of a video at 1080p: the shorter side gets 1080 pixels, the other one keeps the shape (even number, the encoders need
+# it). $null if the video is not above 1080p (the shorter side has 1080 pixels or less)
+function Get-Size1080p {
+    param (
+        [int]$width,
+        [int]$height
+    )
+    $short = [math]::Min($width, $height)
+    if ($short -le 1080) {
+        return $null
+    }
+    $long = [int]([math]::Floor(([math]::Max($width, $height) * 1080 + $short) / (2 * $short)) * 2)
+    if ($width -ge $height) {
+        return @{ Width = $long; Height = 1080 }
+    }
+    return @{ Width = 1080; Height = $long }
+}
+
 # The format every part of one output file gets, from its videos:
-#   Width, Height   = the most common size (a video with another size is scaled to fit, with black bars)
+#   Width, Height   = the most common size (a video with another size is scaled to fit, with black bars); with $to1080p a size
+#                     above 1080p is made smaller to 1080p (SourceWidth, SourceHeight = the size before)
 #   FrameRate       = the most common frame rate; MixedFrameRates = $true if the videos have different frame rates
 #   SampleRate      = the audio sample rate of the videos if they all have the same one, otherwise 48000
 #   HasAudio        = $true if at least one video has audio
 function Get-MergeVideoFormat {
     param (
-        [object[]]$videoInfos
+        [object[]]$videoInfos,
+        [bool]$to1080p = $false
     )
     $size = Get-MostCommonValue -values @($videoInfos | ForEach-Object { "$($_.Width)x$($_.Height)" })
     $frameRates = @($videoInfos | ForEach-Object { $_.FrameRate } | Select-Object -Unique)
@@ -217,9 +237,19 @@ function Get-MergeVideoFormat {
     if ($sampleRates.Count -eq 1) {
         $sampleRate = $sampleRates[0]
     }
+    $sourceSize = @{ Width = [int]$size.Split("x")[0]; Height = [int]$size.Split("x")[1] }
+    $outputSize = $null
+    if ($to1080p) {
+        $outputSize = Get-Size1080p -width $sourceSize.Width -height $sourceSize.Height
+    }
+    if (-not $outputSize) {
+        $outputSize = $sourceSize
+    }
     return @{
-        Width           = [int]$size.Split("x")[0]
-        Height          = [int]$size.Split("x")[1]
+        Width           = $outputSize.Width
+        Height          = $outputSize.Height
+        SourceWidth     = $sourceSize.Width       # the most common size, before it is made smaller to 1080p
+        SourceHeight    = $sourceSize.Height
         FrameRate       = Get-MostCommonValue -values @($videoInfos | ForEach-Object { $_.FrameRate })
         MixedFrameRates = ($frameRates.Count -gt 1)
         SampleRate      = $sampleRate
@@ -248,7 +278,9 @@ function Test-MergeLosslessPossible {
         $groups = @($checks[$checkName] | Group-Object)
         if ($groups.Count -gt 1) {
             $valueTexts = $groups | ForEach-Object {
-                if ($_.Count -eq 1) { "$($_.Name) (1 video)" } else { "$($_.Name) ($($_.Count) videos)" }
+                $valueText = $_.Name
+                if (-not $valueText) { $valueText = "not stored" }
+                if ($_.Count -eq 1) { "$valueText (1 video)" } else { "$valueText ($($_.Count) videos)" }
             }
             return "the videos have different $($checkName): $($valueTexts -join ', ')"
         }
@@ -607,25 +639,25 @@ function Get-SubtitleFileEnding {
     return ".$label.vtt"
 }
 
-# Why a video cannot be encoded on the GPU: "" if it can. The GPU path decodes and scales nothing on the CPU, so
-# a video that needs scaling (other size than the output, rotated, non-square pixels) or a codec the Intel GPU does not
-# decode (same list as Get-UseGpu: H.264, HEVC, MPEG-2, VP9, AV1) needs the CPU.
-function Get-MergeGpuProblem {
+# Why the CPU must decode a video ("" if the GPU can do all of it): the full QSV transcode scales only a video of the most
+# common size to 1080p, it does not turn or pad the picture, and does not decode every codec (Test-GpuDecodesCodec).
+# The GPU encodes the video in both cases.
+function Get-MergeCpuDecodeReason {
     param (
         [hashtable]$videoInfo,
         [hashtable]$format
     )
-    if ($videoInfo.Width -ne $format.Width -or $videoInfo.Height -ne $format.Height) {
+    if ("$($videoInfo.Width)x$($videoInfo.Height)" -notin @("$($format.Width)x$($format.Height)", "$($format.SourceWidth)x$($format.SourceHeight)")) {
         return "$($videoInfo.Width)x$($videoInfo.Height) is scaled to $($format.Width)x$($format.Height)"
     }
     if ($videoInfo.Rotated) {
-        return "rotated video, turned upright on the CPU"
+        return "rotated video, turned upright"
     }
-    if (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
-        return "non-square pixels ($($videoInfo.PixelAspect)), made square on the CPU"
+    if ($videoInfo.PixelAspect -notin @("1:1", "0:1", "")) {
+        return "non-square pixels ($($videoInfo.PixelAspect)), made square"
     }
-    if ($videoInfo.VideoCodec -notin @("h264", "hevc", "mpeg2video", "vp9", "av1")) {
-        return "video is $($videoInfo.VideoCodec), the GPU decodes only H.264, HEVC, MPEG-2, VP9 and AV1"
+    if (-not (Test-GpuDecodesCodec -videoCodec $videoInfo.VideoCodec)) {
+        return "video is $($videoInfo.VideoCodec)"
     }
     return ""
 }
@@ -639,17 +671,29 @@ function Test-MergeNeedsScaling {
     return ($videoInfo.Width -ne $format.Width -or $videoInfo.Height -ne $format.Height -or $videoInfo.Rotated -or $videoInfo.PixelAspect -notin @("1:1", "0:1", ""))
 }
 
+# $true if the video gets black bars or is turned: another size than the most common one and the output, rotated, or non-square pixels
+function Test-MergeOtherSize {
+    param (
+        [hashtable]$videoInfo,
+        [hashtable]$format
+    )
+    $sizes = @("$($format.Width)x$($format.Height)", "$($format.SourceWidth)x$($format.SourceHeight)")
+    return ("$($videoInfo.Width)x$($videoInfo.Height)" -notin $sizes -or $videoInfo.Rotated -or $videoInfo.PixelAspect -notin @("1:1", "0:1", ""))
+}
+
 # Builds the ffmpeg commands of one part. Returns Kind ("Encode" with Command, or "TwoPass" with Pass1Command and Pass2Command).
 #   Video: same filters and encoder options as ReduceVideoQuality.ps1 (Get-VideoFilter, Get-VideoEncoderArgs), always 8-bit:
 #          HDR is tone mapped to SDR (except Lossless, which keeps every pixel as it is).
 #          A video with another size than the output (or rotated, or with non-square pixels) is scaled to fit and gets
 #          black bars. "Original" FPS with different frame rates in the output file: the most common frame rate (-r).
-#          useGpu: all parts of one output file use the same encoder (see Invoke-MergeGroup, "HEVC headers").
+#          useGpu: all parts of one output file use the same encoder (see Invoke-MergeGroup, "Video headers").
+#          cpuDecode: with useGpu, the CPU decodes and filters this video, the GPU encodes it (Get-MergeCpuDecodeReason).
 #          tagBt709: the output file has a tone mapped HDR video, which is tagged BT.709 (the colours of HD SDR video);
 #          the other parts get the same tags with setparams (only the tags, the pixels are not changed), so all parts
-#          have the same HEVC headers. SDR video without tags is shown as BT.709 by players anyway.
+#          have the same video headers. SDR video without tags is shown as BT.709 by players anyway.
 #   Audio: 16-bit FLAC, sample rate of the output, stereo, padded with silence (apad) up to the part duration;
 #          a video without audio gets silence (anullsrc), so the following videos stay in sync.
+#          first_pts=0: audio that starts later than its video gets silence in front; the join ignores a late start time.
 #          -frame_size 4096: the same FLAC block size in every part. The join decodes all parts with the FLAC header of the
 #          first part, which only allows blocks up to its own size (tested: without it, "blocksize 1237 > 1098" errors).
 #   -t <part duration>: every part is exactly as long as its video (the longer of its video and audio).
@@ -663,7 +707,8 @@ function Get-MergePartCommands {
         [string]$partFilename,
         [string]$durationText,
         [string]$statsFilename,
-        [int]$videoBitrateKbps
+        [int]$videoBitrateKbps,
+        [bool]$cpuDecode
     )
     $mode = $options.Mode
     $audioInputArgs = ""
@@ -674,7 +719,7 @@ function Get-MergePartCommands {
             if ($mode -eq "SpeedUp") {
                 $audioFilters += Get-AtempoFilter -ratio $options.Ratio
             }
-            $audioFilters += "aresample=$($format.SampleRate)"
+            $audioFilters += "aresample=$($format.SampleRate):first_pts=0"
             $audioFilters += "apad"
             $audioArgs = "-map 0:a:0 -af `"$($audioFilters -join ',')`" -ac 2 -sample_fmt s16 -frame_size 4096 -c:a flac"
         } else {
@@ -692,20 +737,41 @@ function Get-MergePartCommands {
         $speedUpFilter = "setpts=PTS/$($options.Ratio)"
     }
     $fpsArgs = $options.Fps.Args
+    $frameRate = $videoInfo.FrameRate
     if ($fpsArgs -eq "" -and $format.MixedFrameRates) {
-        $fpsArgs = "-r $($format.FrameRate)"
+        $frameRate = $format.FrameRate
+        # SVT-AV1 stops above 240 fps, and -fpsmax (Get-SvtAv1Settings) cannot be used together with -r
+        if ($options.Codec -eq "av1" -and $frameRate -match "^(\d+)/(\d+)$" -and [long]$matches[1] -gt 240 * [long]$matches[2]) {
+            $frameRate = "240/1"
+        }
+        $fpsArgs = "-r $frameRate"
+    }
+    $svt = $null
+    if ($options.Codec -eq "av1") {
+        $svt = Get-SvtAv1Settings -width $format.Width -height $format.Height -frameRate $frameRate -preset $options.Preset -fps $options.Fps -twoPass ($mode -eq "TargetSize")
     }
 
     # Scale to the output size, keeping the shape of the picture, with black bars (pad) to fill the rest
     $width = $format.Width
     $height = $format.Height
     $scaleFilter = ""
-    if (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
+    $squarePixelsFilter = ""
+    $scale = $null
+    $sourceTo1080p = $videoInfo.Width -eq $format.SourceWidth -and $videoInfo.Height -eq $format.SourceHeight -and `
+        ($format.SourceWidth -ne $width -or $format.SourceHeight -ne $height) -and $videoInfo.PixelAspect -in @("1:1", "0:1", "")
+    if ($sourceTo1080p) {
+        # The most common size made smaller to 1080p: the same shape, no black bars; on the GPU if the GPU decodes the video
+        $scale = @{ Gpu = "${width}:${height}"; Cpu = "${width}:${height}" }
+        $squarePixelsFilter = "setsar=1"
+    } elseif (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
         $scaleFilter = "scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         if ($videoInfo.PixelAspect -notin @("1:1", "0:1", "")) {
             # Non-square pixels: first make them square (shown width = width x pixel aspect)
             $scaleFilter = "scale=trunc(iw*sar/2)*2:ih,setsar=1,$scaleFilter"
         }
+    } elseif ($videoInfo.PixelAspect -ne "1:1") {
+        # Pixel shape not stored in the video: players show square pixels. Written, so all parts have the same video headers
+        $squarePixelsFilter = "setsar=1"
     }
     $tagFilter = ""
     if ($tagBt709) {
@@ -713,7 +779,12 @@ function Get-MergePartCommands {
     }
 
     $mapArgs = "-map 0:$($videoInfo.VideoStreamIndex)"
-    $endArgs = "-t $durationText -map_metadata -1 -map_chapters -1 -tag:v hvc1 `"$partFilename`""
+    $endArgs = "-t $durationText -map_metadata -1 -map_chapters -1 $(Get-VideoTagArgs -codec $options.Codec) `"$partFilename`""
+    # The join needs the same time base in every part, but ffmpeg picks it from the frame rate (30 fps: 15360, 25 fps: 12800),
+    # and a part with another one plays at the wrong speed. 120000 is exact for 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps
+    if ($format.MixedFrameRates -and $fpsArgs -notmatch "^-r ") {
+        $endArgs = "-video_track_timescale 120000 $endArgs"
+    }
     $vfr = ($options.Fps.Args -eq "-fps_mode vfr")
 
     if ($mode -eq "Lossless") {
@@ -725,21 +796,29 @@ function Get-MergePartCommands {
         return @{ Kind = "Encode"; Command = $command }
     }
 
-    $filters = @($scaleFilter, (Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $options.Fps.Filter), $tagFilter) | Where-Object { $_ }
+    $filters = @($scaleFilter, (Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $options.Fps.Filter -cpuDecode $cpuDecode -scale $scale), $squarePixelsFilter, $tagFilter) | Where-Object { $_ }
     $filterArgs = ""
     if ($filters) {
         $filterArgs = "-filter:v `"$($filters -join ',')`""
     }
 
     if ($mode -eq "TargetSize") {
-        # Same as the 2-pass of ReduceVideoQuality.ps1, with the x265 statistics file of this part (in the parts folder)
-        $pass1Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $mapArgs $filterArgs -c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p $fpsArgs -x265-params pass=1:stats=$statsFilename -an -t $durationText -f null NUL"
-        $pass2Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $audioInputArgs $mapArgs $filterArgs -c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p $fpsArgs -x265-params pass=2:stats=$statsFilename $audioArgs $endArgs"
+        # Same as the 2-pass of ReduceVideoQuality.ps1, with the statistics file of this part (in the parts folder);
+        # SVT-AV1 uses ffmpeg's -pass, which writes "<statistics file>-0.log"
+        if ($options.Codec -eq "av1") {
+            $encoderArgs = "-c:v libsvtav1 -b:v ${videoBitrateKbps}k -preset $($svt.Preset) -pix_fmt yuv420p -svtav1-params $($svt.Params) $($svt.FpsArgs)"
+            $passArgs = "-passlogfile $statsFilename -pass {0}"
+        } else {
+            $encoderArgs = "-c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p"
+            $passArgs = "-x265-params pass={0}:stats=$statsFilename"
+        }
+        $pass1Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $mapArgs $filterArgs $encoderArgs $fpsArgs $($passArgs -f 1) -an -t $durationText -f null NUL"
+        $pass2Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $($passArgs -f 2) $audioArgs $endArgs"
         return @{ Kind = "TwoPass"; Pass1Command = $pass1Command; Pass2Command = $pass2Command }
     }
 
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $options.Crf -preset $options.Preset -vfr $vfr
-    $command = "ffmpeg -y $(Get-InputArgs -useGpu $useGpu -filename $videoInfo.Path) $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $audioArgs $endArgs"
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $options.Crf -preset $options.Preset -vfr $vfr -codec $options.Codec -svt $svt
+    $command = "ffmpeg -y $(Get-InputArgs -useGpu $useGpu -filename $videoInfo.Path -cpuDecode $cpuDecode) $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $audioArgs $endArgs"
     return @{ Kind = "Encode"; Command = $command }
 }
 
@@ -756,7 +835,7 @@ function Set-MergePartCommands {
     foreach ($part in $plan.Parts) {
         $commands = Get-MergePartCommands -videoInfo $part.Info -format $plan.Format -options $options -useGpu $useGpu `
             -tagBt709 $plan.TagBt709 -partFilename $part.TempPath -durationText $part.DurationText `
-            -statsFilename $part.StatsFilename -videoBitrateKbps $plan.VideoBitrateKbps
+            -statsFilename $part.StatsFilename -videoBitrateKbps $plan.VideoBitrateKbps -cpuDecode $part.CpuDecode
         $part.Commands = $commands
         $part.Key = "$($part.Info.Path)|$($part.Info.SizeBytes)|$($part.Info.LastWriteTicks)`n$($commands.Command)`n$($commands.Pass1Command)`n$($commands.Pass2Command)"
     }
@@ -765,7 +844,7 @@ function Set-MergePartCommands {
 # Builds everything a merge needs before ffmpeg runs: for every output file its parts with times and commands.
 #   options: Mode ("Reduce", "SpeedUp", "TargetSize", "Lossless"), Crf, Preset, Fps (@{ Args; Filter }), Ratio,
 #            WithAudio, AudioArgs (ffmpeg audio options of the join), AudioKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
-#            UseGpu ($true if the Intel GPU may be used)
+#            UseGpu ($true if the Intel GPU may be used), Codec ("av1", else HEVC; Lossless is HEVC only)
 #   Part duration = video duration / speed-up ratio, rounded down to microseconds; part start = sum of the durations before it.
 #   Rounded down: a frame exactly at the end of a part belongs to the next part. Rounded up, -t would keep it (tested:
 #   4.0 s at 1.5x = 2.6666... s, as 2.666667 the frame at 80/30 s was kept and had the same time as the next part's first frame).
@@ -788,7 +867,7 @@ function Get-MergePlan {
     $plans = @()
     foreach ($group in $groups) {
         $infos = @($group.Videos | ForEach-Object { $videoInfos[$_] })
-        $format = Get-MergeVideoFormat -videoInfos $infos
+        $format = Get-MergeVideoFormat -videoInfos $infos -to1080p ([bool]$options.To1080p)
         $partsFolder = Join-Path $outputFolder "$($group.Name).parts"
         $folderVideoNames = Get-FolderVideoNames -videoFiles $group.Videos
         $parts = @()
@@ -809,6 +888,7 @@ function Get-MergePlan {
                 TempPath        = Join-Path $partsFolder "$partName.tmp.mp4"
                 KeyPath         = Join-Path $partsFolder "$partName.key.txt"
                 StatsFilename   = "$partName.log"
+                CpuDecode       = $false
                 Subtitles       = Get-SubtitleSources -videoInfo $info -folderVideoNames $folderVideoNames[(Split-Path $info.Path -Parent)]
             }
             $offset += $duration
@@ -822,8 +902,9 @@ function Get-MergePlan {
             TotalSeconds   = $offset
             SubtitleLabels = @(Get-MergeSubtitleLabels -parts $parts)
             VideoBitrateKbps = 0
+            BitrateText    = ""
             UseGpu         = $false
-            CpuReason      = ""
+            CpuDecodeText  = ""                   # the videos the CPU decodes and scales for the GPU, with the reasons
             TagBt709       = $false
             Error          = ""
         }
@@ -836,22 +917,29 @@ function Get-MergePlan {
                 $audioKbps = $options.AudioKbps
                 $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - $audioKbps
             }
+            if ($options.Codec -eq "av1" -and $plan.VideoBitrateKbps -gt 100000) {
+                $plan.BitrateText = "SVT-AV1 takes at most 100000 kbit/s (the size math gives $($plan.VideoBitrateKbps)k), so the output is smaller than $($options.TargetMB) MB."
+                $plan.VideoBitrateKbps = 100000
+            }
             if ($plan.VideoBitrateKbps -le 0) {
                 $minimumMB = [math]::Ceiling(($audioKbps + 1) * $offset / 8000)
                 $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs $audioKbps kbit/s), at least $minimumMB MB."
             }
         }
 
-        # Encoder: the GPU only if every video of this output file can use it (see Invoke-MergeGroup, "HEVC headers")
+        # Encoder: the GPU for every part of the file (see Invoke-MergeGroup, "Video headers"); the CPU decodes some videos for it
         $useGpu = $options.UseGpu -and ($options.Mode -in @("Reduce", "SpeedUp"))
         if ($useGpu) {
-            $gpuProblems = @($parts | ForEach-Object {
-                $problem = Get-MergeGpuProblem -videoInfo $_.Info -format $format
-                if ($problem) { "$($_.Title): $problem" }
-            })
-            if ($gpuProblems.Count -gt 0) {
-                $useGpu = $false
-                $plan.CpuReason = "encoded on the CPU, because all parts of one file must come from the same encoder and these videos need the CPU: $($gpuProblems -join '; ')"
+            $cpuDecodeTexts = @()
+            foreach ($part in $parts) {
+                $reason = Get-MergeCpuDecodeReason -videoInfo $part.Info -format $format
+                $part.CpuDecode = [bool]$reason
+                if ($reason) {
+                    $cpuDecodeTexts += "$($part.Title): $reason"
+                }
+            }
+            if ($cpuDecodeTexts.Count -gt 0) {
+                $plan.CpuDecodeText = "Decoded and scaled on the CPU, encoded on the GPU: $($cpuDecodeTexts -join '; ')"
             }
         }
         $plan.TagBt709 = ($options.Mode -ne "Lossless") -and [bool]($infos | Where-Object { $_.HdrType })
@@ -864,7 +952,7 @@ function Get-MergePlan {
 # The command that joins the parts into the output file
 #   -f concat with the list file: the parts one after the other, each starting exactly at the sum of the durations before it
 #   input 1 = chapters file, inputs 2, 3 ... = merged subtitles (embedded as mov_text, the only text subtitle format of MP4)
-#   -c:v copy (the parts are already HEVC), audio encoded once (options.AudioArgs: AAC or Opus, mono or stereo)
+#   -c:v copy (the parts are already HEVC or AV1), audio encoded once (options.AudioArgs: AAC or Opus, mono or stereo)
 #   -map_metadata 1: file metadata from the chapters file, which has none (-map_metadata -1 would also drop the chapter titles)
 #   -movie_timescale 1000: the chapter track of the MP4 uses the movie timescale. FFmpeg 9 chooses it from the other tracks,
 #   e.g. 48,000,000 per second, and a chapter longer than 2^31 of these units (here 44 s) does not fit: the chapter track
@@ -898,7 +986,7 @@ function Get-MergeJoinCommand {
     if ($subtitleFiles.Count -gt 0) {
         $subtitleArgs = "-c:s mov_text$subtitleArgs"
     }
-    return "ffmpeg $inputArgs $mapArgs -map_metadata 1 -map_chapters 1 $codecArgs $subtitleArgs -metadata title=`"$($plan.Name)`" -tag:v hvc1 -movie_timescale 1000 -movflags +faststart `"$outputFilename`""
+    return "ffmpeg $inputArgs $mapArgs -map_metadata 1 -map_chapters 1 $codecArgs $subtitleArgs -metadata title=`"$($plan.Name)`" $(Get-VideoTagArgs -codec $options.Codec) -movie_timescale 1000 -movflags +faststart `"$outputFilename`""
 }
 
 # Deletes the files the merge made in the parts folder, then the folder if it is empty (other files are never deleted)
@@ -992,17 +1080,24 @@ function Test-PathInsideFolder {
     return (($path.TrimEnd("\") + "\").StartsWith($folder.TrimEnd("\") + "\", [System.StringComparison]::OrdinalIgnoreCase))
 }
 
-# The HEVC headers (parameter sets VPS, SPS, PPS) of the video of an MP4 file, as hex text.
+# The video headers of an MP4 file as hex text. HEVC: the parameter sets VPS, SPS and PPS.
 # They are in the hvcC box of the file, which ffprobe shows as "extradata" (a hex dump, "00000000: 0101 6000 ...").
 # hvcC: 22 bytes of general values, byte 22 = number of arrays; each array: NAL type (low 6 bits), number of NAL units
 # (2 bytes), then each NAL unit: length (2 bytes) and its bytes. Types 32, 33, 34 = VPS, SPS, PPS. Other NAL units
 # in hvcC (SEI messages, e.g. the x265 version text) do not change how the video decodes, they are not compared.
-function Get-HevcParameterSets {
+# AV1 (the av1C box starts with byte 0x81, hvcC with 0x01): "av1" and the fields of the sequence header without the level,
+# which may differ (it depends on the frame rate of the part): every keyframe has its own sequence header (AV1 specification
+# 7.5), so a decoder reads the level of each part.
+function Get-VideoHeaders {
     param (
         [string]$filename
     )
     $dump = ffprobe -v error -select_streams v:0 -show_entries stream=extradata -show_data -of default "$filename" | Out-String
     $hex = (([regex]::Matches($dump, "(?m)^[0-9a-f]{8}: ((?:[0-9a-f]{2,4} )+)") | ForEach-Object { $_.Groups[1].Value }) -join "").Replace(" ", "")
+    if ($hex.StartsWith("81")) {
+        $fields = Get-VideoHeaderFields -filename $filename
+        return "av1 " + (($fields.Keys | Where-Object { $_ -notmatch "^(obu_size|trailing_.*)$" } | ForEach-Object { "$_=$($fields[$_])" }) -join " ")
+    }
     if ($hex.Length -lt 46) {
         return ""
     }
@@ -1025,44 +1120,47 @@ function Get-HevcParameterSets {
     return ($parameterSets -join " ")
 }
 
-# The parts whose HEVC headers (Get-HevcParameterSets) differ from those of the first part.
+# The parts whose video headers (Get-VideoHeaders) differ from those of the first part.
 function Get-MergePartsWithOtherHeaders {
     param (
         [object[]]$parts
     )
-    $firstHeaders = Get-HevcParameterSets -filename $parts[0].PartPath
-    return @($parts | Where-Object { (Get-HevcParameterSets -filename $_.PartPath) -ne $firstHeaders })
+    $firstHeaders = Get-VideoHeaders -filename $parts[0].PartPath
+    return @($parts | Where-Object { (Get-VideoHeaders -filename $_.PartPath) -ne $firstHeaders })
 }
 
-# The colour fields of the HEVC headers of an MP4 file (VUI of the SPS, H.265 section E.2.1), as a hashtable name = value.
+# The fields of the video headers of an MP4 file (HEVC: VPS, SPS, PPS; AV1: sequence header), as name = value.
 # Read with the ffmpeg bitstream filter trace_headers (ffmpeg-bitstream-filters documentation), which prints every header
 # field as "[trace_headers @ ...] <bit position> <name> <bits> = <value>"; the headers of the file come before the first
-# "Packet:" line. A field the headers do not have is not in the result (H.265 writes video_format and
-# video_full_range_flag only with video_signal_type_present_flag, the three colours only with colour_description_present_flag).
-function Get-HevcColourFields {
+# "Packet:" line. Every name once, its first value; names with an index are left out, e.g. "seq_level_idx[0]" (the AV1 level).
+# A field the headers do not have is not in the result (H.265 writes video_format and video_full_range_flag only with
+# video_signal_type_present_flag, the three colours only with colour_description_present_flag). HEVC has the chroma position
+# twice (top and bottom field, the same here), hevc_metadata sets both with one option, so it is one field here too.
+function Get-VideoHeaderFields {
     param (
         [string]$filename
     )
-    $names = @("video_format", "video_full_range_flag", "colour_primaries", "transfer_characteristics", "matrix_coefficients")
-    $fields = @{}
+    $fields = [ordered]@{}
     foreach ($line in (ffmpeg -hide_banner -v info -i "$filename" -map 0:v:0 -c copy -bsf:v trace_headers -frames:v 1 -f null - 2>&1)) {
         $text = "$line"
         if ($text -match '^\[trace_headers @ [^\]]+\] Packet:') {
             break
         }
         if ($text -match '^\[trace_headers @ [^\]]+\] +\d+ +(\w+) +[01]+ = (\d+)$') {
-            if (($names -contains $Matches[1]) -and -not $fields.ContainsKey($Matches[1])) {
-                $fields[$Matches[1]] = [int]$Matches[2]
+            $value = [long]$Matches[2]
+            $name = $Matches[1] -replace "_top_field$", ""
+            if (-not $fields.Contains($name)) {
+                $fields[$name] = $value
             }
         }
     }
     return $fields
 }
 
-# Writes the part again with other colour fields in its HEVC headers: stream copy with the bitstream filter hevc_metadata
+# Writes the part again with other colour fields in its video headers: stream copy with hevc_metadata or av1_metadata
 # (ffmpeg-bitstream-filters documentation), so every frame and the audio stay exactly as they are, only the header fields change.
-# The new file replaces the part only if ffmpeg succeeded and, when $mustMatch is given, its HEVC headers are then equal to
-# $mustMatch (Get-HevcParameterSets text); otherwise the part stays as it was. Returns $true if the part was replaced.
+# The new file replaces the part only if ffmpeg succeeded and, when $mustMatch is given, its video headers are then equal to
+# $mustMatch (Get-VideoHeaders text); otherwise the part stays as it was. Returns $true if the part was replaced.
 function Set-MergePartColourFields {
     param (
         [hashtable]$part,
@@ -1070,10 +1168,14 @@ function Set-MergePartColourFields {
         [string]$mustMatch
     )
     $tempPath = $part.PartPath -replace '\.mp4$', '.headers.mp4'
-    ffmpeg -hide_banner -v error -y -i "$($part.PartPath)" -map 0 -c copy -bsf:v $bitstreamFilter -map_metadata -1 -tag:v hvc1 "$tempPath"
+    $tagArgs = @()
+    if ($bitstreamFilter.StartsWith("hevc")) {
+        $tagArgs = @("-tag:v", "hvc1")
+    }
+    ffmpeg -hide_banner -v error -y -i "$($part.PartPath)" -map 0 -c copy -bsf:v $bitstreamFilter -map_metadata -1 $tagArgs "$tempPath"
     $replaced = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $tempPath)
     if ($replaced -and $mustMatch) {
-        $replaced = ((Get-HevcParameterSets -filename $tempPath) -eq $mustMatch)
+        $replaced = ((Get-VideoHeaders -filename $tempPath) -eq $mustMatch)
     }
     if ($replaced) {
         Move-Item -LiteralPath $tempPath -Destination $part.PartPath -Force
@@ -1083,7 +1185,7 @@ function Set-MergePartColourFields {
     return $replaced
 }
 
-# Makes the colour fields of the HEVC headers of the parts equal to those of part 1, without encoding again
+# Makes the colour fields of the video headers of the parts equal to those of part 1, without encoding again
 # (a few seconds a part). Returns the parts that still have other headers than part 1 afterwards.
 # Why: libx265 and hevc_qsv copy the colour tags of the source into the headers. A source with tags (e.g. "tv, bt709")
 # gives a part with a colour description, a source without tags gives a part without one, and the join needs the same
@@ -1091,41 +1193,77 @@ function Set-MergePartColourFields {
 # (GPU, hevc_qsv); the only difference was colour_description_present_flag 0 instead of 1 with colours 1 (BT.709).
 # The colour fields do not change how a picture decodes, and the joined file shows every part with the headers of part 1
 # anyway, so the viewer sees the same video as with a successful join.
-# A field part 1 does not have gets its H.265 default (section E.3.1: video_format 5, video_full_range_flag 0, colours
-# 2 = unspecified), which means the same as not having it. Then part 1 is written again with it, and all other parts too
-# (the parts that had the same headers as part 1 have no such field either).
+# The chroma position too: an encoder writes it only if the source has it (e.g. not for VP8 in WebM).
+# A field part 1 does not have gets its default (H.265 section E.3.1: video_format 5, video_full_range_flag 0, colours
+# 2 = unspecified, chroma position 0; AV1: colours 2, color_range 0, chroma_sample_position 0), which means the same as not
+# having it. Then part 1 is written again with it, and all other parts too (the parts that had the same headers as part 1
+# have no such field either).
+# HEVC also has the frame rate and the level (it depends on the frame rate) in the headers. FPS "VFR" keeps the frame rate of
+# every video, so they can differ: the frame rate of part 1 (players use the frame times of the MP4 file, not this value) and
+# the highest level of all parts are written.
 # differentParts: the parts with other headers than part 1 (Get-MergePartsWithOtherHeaders)
 function Repair-MergePartColourFields {
     param (
         [object[]]$parts,
         [object[]]$differentParts
     )
-    $defaults = [ordered]@{ video_format = 5; video_full_range_flag = 0; colour_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2 }
-    $firstFields = Get-HevcColourFields -filename $parts[0].PartPath
+    $filterName = "hevc_metadata"
+    $defaults = [ordered]@{ video_format = 5; video_full_range_flag = 0; colour_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2; chroma_sample_loc_type = 0 }
+    $isAv1 = (Get-VideoHeaders -filename $parts[0].PartPath).StartsWith("av1")
+    if ($isAv1) {
+        $filterName = "av1_metadata"
+        $defaults = [ordered]@{ color_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2; color_range = 0; chroma_sample_position = 0 }
+    }
+    $firstFields = Get-VideoHeaderFields -filename $parts[0].PartPath
     $settings = @()
     foreach ($name in $defaults.Keys) {
         $value = $defaults[$name]
-        if ($firstFields.ContainsKey($name)) {
+        if ($firstFields.Contains($name)) {
             $value = $firstFields[$name]
         }
         $settings += "$name=$value"
     }
-    $bitstreamFilter = "hevc_metadata=" + ($settings -join ":")
+    $rewriteAll = @($defaults.Keys | Where-Object { -not $firstFields.Contains($_) }).Count -gt 0
+    if (-not $isAv1) {
+        $rate = "$($firstFields["vui_time_scale"])/$($firstFields["vui_num_units_in_tick"])"
+        $otherRate = $false
+        $level = $firstFields["general_level_idc"]
+        foreach ($part in $differentParts) {
+            $partFields = Get-VideoHeaderFields -filename $part.PartPath
+            $partLevel = $partFields["general_level_idc"]
+            if ($partLevel -gt $level) {
+                $level = $partLevel
+                $rewriteAll = $true
+            }
+            if ("$($partFields["vui_time_scale"])/$($partFields["vui_num_units_in_tick"])" -ne $rate) {
+                $otherRate = $true
+            }
+        }
+        # tick_rate also writes the frame rate into the VPS, where libx265 has none, so part 1 needs it too
+        if ($otherRate -and $rate -ne "/") {
+            $settings += "tick_rate=$rate"
+            $rewriteAll = $true
+        }
+        if ($level) {
+            $settings += "level=$level"
+        }
+    }
+    $bitstreamFilter = "$filterName=" + ($settings -join ":")
 
     $partsToWrite = $differentParts
-    if ($firstFields.Count -lt $defaults.Count) {
+    if ($rewriteAll) {
         if (-not (Set-MergePartColourFields -part $parts[0] -bitstreamFilter $bitstreamFilter -mustMatch "")) {
             return $differentParts
         }
         $partsToWrite = $parts[1..($parts.Count - 1)]
     }
-    $firstHeaders = Get-HevcParameterSets -filename $parts[0].PartPath
+    $firstHeaders = Get-VideoHeaders -filename $parts[0].PartPath
     $stillDifferent = @()
     foreach ($part in $partsToWrite) {
         if (Test-MergeCancelled) {
             break
         }
-        if ((Get-HevcParameterSets -filename $part.PartPath) -eq $firstHeaders) {
+        if ((Get-VideoHeaders -filename $part.PartPath) -eq $firstHeaders) {
             continue
         }
         if (-not (Set-MergePartColourFields -part $part -bitstreamFilter $bitstreamFilter -mustMatch $firstHeaders)) {
@@ -1135,7 +1273,7 @@ function Repair-MergePartColourFields {
     return $stillDifferent
 }
 
-# Parts made in an earlier run whose HEVC headers differ from those of the first part made in this run.
+# Parts made in an earlier run whose video headers differ from those of the first part made in this run.
 # Why: an FFmpeg or GPU driver update between two runs can change the headers the encoder writes; a part made again in
 # this run gets the headers of the current encoder. Empty if no part was made in this run (then nothing tells which
 # headers are the current ones).
@@ -1147,8 +1285,8 @@ function Get-MergeStaleParts {
     if ($newParts.Count -eq 0) {
         return @()
     }
-    $currentHeaders = Get-HevcParameterSets -filename $newParts[0].PartPath
-    return @($parts | Where-Object { (-not $_.MadeInThisRun) -and ((Get-HevcParameterSets -filename $_.PartPath) -ne $currentHeaders) })
+    $currentHeaders = Get-VideoHeaders -filename $newParts[0].PartPath
+    return @($parts | Where-Object { (-not $_.MadeInThisRun) -and ((Get-VideoHeaders -filename $_.PartPath) -ne $currentHeaders) })
 }
 
 # h:mm:ss, e.g. 1:05:09; the hours go past 23, e.g. 30:00:00 for 30 hours
@@ -1168,7 +1306,7 @@ function Format-Duration {
 #                also counting the running part; not known until 10 s of parts are made
 #   join speed = the same for the joins of this run, also counting the running join; until 10 s of joining: 80x
 #                (measured on an i7-1165G7: 85x to 94x in 5 joins of 25 to 60 minutes of video; once 21x while the PC was busy).
-# The short steps between (HEVC header check, subtitles, chapters) are not counted.
+# The short steps between (video header check, subtitles, chapters) are not counted.
 
 # $true if the part was made in an earlier run from the same source file with the same commands (it is used again)
 function Test-MergePartDone {
@@ -1320,13 +1458,17 @@ function Invoke-MergeGroup {
     $partCount = $plan.Parts.Count
 
     # 1. Parts
-    $encoderText = "CPU (libx265)"
+    $cpuEncoder = Get-VideoEncoderName -useGpu $false -codec $options.Codec
+    $encoderText = "CPU ($cpuEncoder)"
     if ($plan.UseGpu) {
-        $encoderText = "GPU (hevc_qsv)"
+        $encoderText = "GPU ($(Get-VideoEncoderName -useGpu $true -codec $options.Codec))"
     }
     Write-MergeLog "$($plan.Name).mp4: $(Format-VideoCount -count $partCount), encoder $encoderText"
-    if ($plan.CpuReason) {
-        Write-MergeLog "    $($plan.CpuReason)"
+    if ($plan.CpuDecodeText) {
+        Write-MergeLog "    $($plan.CpuDecodeText)"
+    }
+    if ($plan.BitrateText) {
+        Write-MergeLog "    $($plan.BitrateText)"
     }
     $partIndex = 0
     while ($partIndex -lt $partCount) {
@@ -1359,10 +1501,10 @@ function Invoke-MergeGroup {
         Start-MergeWork -progress $progress -kind "Part"
         $commands = $part.Commands
         if ($commands.Kind -eq "TwoPass") {
-            $exitCode = Invoke-MergeFfmpeg -command $commands.Pass1Command -stepText "$stepText, pass 1 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+            $exitCode = Invoke-MergeFfmpeg -command $commands.Pass1Command -stepText "$stepText, pass 1 of 2, CPU ($cpuEncoder)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
             if ($exitCode -eq 0 -and -not (Test-MergeCancelled)) {
                 $progress.RunningOffset = [double]$part.DurationSeconds
-                $exitCode = Invoke-MergeFfmpeg -command $commands.Pass2Command -stepText "$stepText, pass 2 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+                $exitCode = Invoke-MergeFfmpeg -command $commands.Pass2Command -stepText "$stepText, pass 2 of 2, CPU ($cpuEncoder)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
             }
             foreach ($statsFile in (Get-ChildItem -LiteralPath $partsFolder -File -Filter "$($part.StatsFilename)*")) {
                 Remove-Item -LiteralPath $statsFile.FullName -Force
@@ -1371,8 +1513,9 @@ function Invoke-MergeGroup {
             $exitCode = Invoke-MergeFfmpeg -command $commands.Command -stepText "$stepText, $encoderText" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
         }
 
-        # GPU failed: all parts of one file must come from the same encoder, so the whole file is made on the CPU
-        # (parts made on the GPU before have another key now, so they are made again)
+        # Full QSV transcode failed: this part again, the CPU decodes and the GPU encodes. If that fails too: all parts of one
+        # file must come from the same encoder, so the whole file is made on the CPU (parts made on the GPU before have
+        # another key now, so they are made again)
         if ($plan.UseGpu -and -not (Test-MergeCancelled)) {
             $gpuError = ""
             if ($exitCode -ne 0) {
@@ -1380,8 +1523,15 @@ function Invoke-MergeGroup {
             } elseif (-not (Test-OutputHasVideo -outputFilename $part.TempPath)) {
                 $gpuError = "GPU encode wrote no video frames"
             }
+            if ($gpuError -and -not $part.CpuDecode) {
+                Write-MergeLog "$gpuError, trying again: the CPU decodes, the GPU encodes."
+                $part.CpuDecode = $true
+                Set-MergePartCommands -plan $plan -options $options -useGpu $true
+                $progress.RunningKind = ""
+                continue
+            }
             if ($gpuError) {
-                Write-MergeLog "$gpuError, switching to full software transcode (libx265) for all parts of this file (all parts of one file must come from the same encoder)."
+                Write-MergeLog "$gpuError, switching to full software transcode ($cpuEncoder) for all parts of this file (all parts of one file must come from the same encoder)."
                 if (Test-Path -LiteralPath $part.TempPath) {
                     Remove-Item -LiteralPath $part.TempPath -Force
                 }
@@ -1393,7 +1543,7 @@ function Invoke-MergeGroup {
                 $progress.PartWorkDone = 0.0
                 $progress.PartTime = 0.0
                 $progress.RunningKind = ""
-                $encoderText = "CPU (libx265)"
+                $encoderText = "CPU ($cpuEncoder)"
                 $partIndex = 0
                 continue
             }
@@ -1415,29 +1565,29 @@ function Invoke-MergeGroup {
         $partIndex++
     }
 
-    # 2. HEVC headers: the join copies the video of the parts, and an MP4 file has one set of HEVC headers (VPS, SPS, PPS),
-    #    the one of the first part. A part with other headers would not decode (tested: GPU and CPU parts mixed in one
-    #    file give a broken picture from the first CPU part on). So all parts must have the headers of the first part.
+    # 2. Video headers: the join copies the video of the parts, and an MP4 file has one set of video headers (HEVC: VPS, SPS,
+    #    PPS; AV1: the sequence header), the one of the first part. A part with other headers would not decode (tested: GPU and
+    #    CPU parts mixed in one file give a broken picture from the first CPU part on). So all parts must have the headers of the first part.
     #    Repaired automatically: other colour fields (sources with and without colour tags) are rewritten without
     #    encoding again; parts of an earlier run with other headers (FFmpeg or GPU driver update) are made again once.
     $differentParts = @(Get-MergePartsWithOtherHeaders -parts $plan.Parts)
     if ($differentParts.Count -gt 0) {
         $differentCount = $differentParts.Count
-        Write-MergeLog "HEVC headers: $(Format-VideoCount -count $differentCount) with other headers than part 1, writing the colour fields of part 1 into them (no new encode)..."
+        Write-MergeLog "Video headers: $(Format-VideoCount -count $differentCount) with other headers than part 1, writing the colour and frame rate fields of part 1 into them (no new encode)..."
         $differentParts = @(Repair-MergePartColourFields -parts $plan.Parts -differentParts $differentParts)
         if (Test-MergeCancelled) {
             return @{ Status = "Cancelled"; Message = "Cancelled. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
         }
         if ($differentParts.Count -eq 0) {
-            Write-MergeLog "HEVC headers: all $differentCount made equal to part 1 (only the colour fields differed)."
+            Write-MergeLog "Video headers: all $differentCount made equal to part 1 (only colour, frame rate or level fields differed)."
         } else {
-            Write-MergeLog "HEVC headers: $($differentCount - $differentParts.Count) of $differentCount made equal to part 1; the other $($differentParts.Count) differ in more than the colour fields."
+            Write-MergeLog "Video headers: $($differentCount - $differentParts.Count) of $differentCount made equal to part 1; the other $($differentParts.Count) differ in other fields too."
         }
     }
     if ($differentParts.Count -gt 0 -and -not $headersRedone) {
         $staleParts = @(Get-MergeStaleParts -parts $plan.Parts)
         if ($staleParts.Count -gt 0) {
-            Write-MergeLog "HEVC headers: parts made in an earlier run have other headers than the parts made now (FFmpeg or GPU driver changed), making them again: $(Format-VideoCount -count $staleParts.Count)."
+            Write-MergeLog "Video headers: parts made in an earlier run have other headers than the parts made now (FFmpeg or GPU driver changed), making them again: $(Format-VideoCount -count $staleParts.Count)."
             foreach ($part in $staleParts) {
                 foreach ($oldFile in @($part.PartPath, $part.KeyPath)) {
                     if (Test-Path -LiteralPath $oldFile) {
@@ -1451,7 +1601,7 @@ function Invoke-MergeGroup {
     }
     if ($differentParts.Count -gt 0) {
         $part = $differentParts[0]
-        return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other HEVC headers than part 1 that could not be made equal automatically, joining them would give a broken video. Delete the folder $partsFolder and run the merge again." }
+        return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other video headers than part 1 that could not be made equal automatically, joining them would give a broken video. Delete the folder $partsFolder and run the merge again." }
     }
 
     # 3. Subtitles: each label becomes one merged WebVTT file; other formats are converted to WebVTT first (ffmpeg)
@@ -1877,8 +2027,9 @@ function Start-Merger {
         }
         if ($plan.UseGpu) {
             Write-Host "  Encoder: GPU (hevc_qsv)."
-        } elseif ($plan.CpuReason) {
-            Write-Host "  Encoder: CPU (libx265), $($plan.CpuReason)."
+            if ($plan.CpuDecodeText) {
+                Write-Host "  $($plan.CpuDecodeText)."
+            }
         } else {
             Write-Host "  Encoder: CPU (libx265)."
         }

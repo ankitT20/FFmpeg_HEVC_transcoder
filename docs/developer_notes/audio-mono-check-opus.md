@@ -84,6 +84,7 @@ Untouched is removed for Speed up, All in one and Merge (the audio is re-encoded
 | Mono chosen (source has 2 or more channels) | `aresample=ochl=mono:rematrix_maxval=1` |
 | Stereo, source has more than 2 channels (not Untouched) | `aresample=ochl=stereo:rematrix_maxval=1` |
 | Speed up | the filter is appended after `atempo` in `-filter_complex` (an output fed by `-filter_complex` cannot also take `-af`) |
+| Speed up and merge parts | `aresample=first_pts=0` in front: audio that starts later than its video (some MKV and WMV files) gets silence there, so it keeps its place. `atempo` does not make a late start time shorter, and the join of a merge ignores it |
 
 `-ac 1` / `-ac 2` alone was not used: with float input encoders (aac) it made stereo→mono 3 dB louder and 5.1→stereo 7.7 dB louder in tests (peak −16.2 dB vs −23.6 dB with `rematrix_maxval=1`), so loud parts clip.
 
@@ -108,4 +109,4 @@ A changed mono or type answer resets the Audio choice to "" (= the recommended o
 | Console Reduce / Speed up / WhatsApp, Merger reduce and target size | instabox, pwsh 7 | pass, Opus mono/stereo as expected, speed-up filter order right |
 | `linux/tests/core_test.sh` (52 checks: new dry-run audio cases, check-audio on same / different / mono / 5.1 / no audio, mono encode keeps the peak level) | instabox, FFmpeg n9.1 | 52/52 |
 | TUI in tmux: check text + %, Start blocked while checking, new video stops the old check, rules and reset to recommended, encode gives Opus 32k mono | instabox | pass |
-| Window (WPF), Windows PowerShell 5.1 | `win_test_kit_t27` (outside the repo) on the user's PC | pending |
+| Window (WPF), Windows PowerShell 5.1 | Windows 11 | pass |

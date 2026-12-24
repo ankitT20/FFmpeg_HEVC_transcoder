@@ -12,14 +12,22 @@
 #   hevc-core.sh merge-scan <library folder>
 #   hevc-core.sh merge [merge options] [--dry-run] <library folder>
 #   hevc-core.sh gpu-detect
+#   hevc-core.sh ffmpeg-use 8.1|9.1           (8.1: for NVENC with an NVIDIA driver older than 610)
 #
 # Options (encode, estimate-lossless):
-#   --mode reduce|whatsapp|speedup|allinone    default reduce (the tabs of the app, same as options 1-4 on Windows):
-#                                              reduce   = re-encode at the chosen quality (CRF)
-#                                              whatsapp = 2-pass to exactly 180 MB (the quality option is not used)
-#                                              speedup  = faster video and audio at the chosen quality
-#                                              allinone = speedup, then a 2-pass to 180 MB if the sped-up video is 180 MB or more
-#   --ratio <N>                                speedup / allinone: 1.25 1.5 1.75 2 2.25 2.5 2.75 3 3.5 4 4.5 5 5.5 6 6.5 7 8 9 10 15 20,
+#   --mode reduce|speedup|whatsapp             default reduce (the first 3 tabs of the app):
+#                                              reduce   = Reduce File Size: re-encode at the chosen quality (CRF)
+#                                              speedup  = Reduce with Speed Up: faster video and audio at the chosen quality
+#                                              whatsapp = WhatsApp 180MB, see --whatsapp-mode
+#   --whatsapp-mode normal|detailed|size       default normal:
+#                                              normal   = 2-pass to exactly 180 MB (the quality option is not used)
+#                                              detailed = speed-up at the chosen quality, then a 2-pass to 180 MB if the
+#                                                         sped-up video is 180 MB or more
+#                                              size     = 2-pass to exactly --target-mb MB
+#   --target-mb <N>                            whatsapp size: the size of the output in MB (1 MB = 1000000 bytes), a whole number
+#   --resolution original|1080p                default 1080p: a video above 1080p (the shorter side has more than 1080 pixels) is
+#                                              made smaller to 1080p, smaller videos keep their size; not for lossless
+#   --ratio <N>                                speedup / whatsapp detailed: 1.25 1.5 1.75 2 2.25 2.5 2.75 3 3.5 4 4.5 5 5.5 6 6.5 7 8 9 10 15 20,
 #                                              default 2; from 7 the output is without audio
 #   --codec hevc|av1                          default hevc
 #   --quality good|normal|low|lossless|<CRF>   default good; CRF 1-51 (HEVC) or 1-63 (AV1); lossless is HEVC only
@@ -34,19 +42,21 @@
 #                                              (aac and aac128 are the older names of aac-up-to-320 and aac-128)
 #   --mono yes|no                              default no; yes = the audio is mixed down to 1 channel, (L+R)/2.
 #                                              The TUI offers it only if check-audio finds left and right the same.
-#                                              whatsapp / allinone: the audio of the 2-pass is Opus 64k mono with --mono yes
+#                                              whatsapp: the audio of the 2-pass is Opus 64k mono with --mono yes
 #                                              (or a mono source), else Opus 96k stereo; --audio none = without audio.
 #                                              More than 2 channels (5.1, 7.1) are always mixed down to stereo when re-encoded.
 #   --output-dir <folder>                      default: the folder of the video
 #   --gpu none|nvenc|qsv|vaapi                 default none (CPU); the GPU of gpu-detect: video decoded, filtered and encoded
-#                                              on the GPU, the CPU if that fails. Not for lossless and 2-pass (CPU only)
+#                                              on the GPU; what the GPU cannot decode is decoded on the CPU; all on the CPU if
+#                                              that fails too. Not for lossless and 2-pass (CPU only)
 #   --dry-run                                  encode: print the ffmpeg command and stop
 #
-# Merge options (merge; Merge library, same rules as Merger.ps1 on Windows):
+# Merge options (merge; Merge Library, same rules as Merger.ps1 on Windows):
 #   --mode reduce|speedup|target-size|lossless default reduce; target-size = 2-pass, each output file of --target-mb MB
 #                                              (video kbit/s = floor(MB x 8000 / seconds) - audio kbit/s); lossless: HEVC only
-#   --ratio, --codec, --quality (good|normal|low|<CRF>), --preset, --fps, --vfr-type: as for encode; HDR is always tone
-#                                              mapped to 8-bit SDR (lossless keeps it)
+#   --ratio, --codec, --quality (good|normal|low|<CRF>), --preset, --resolution, --fps, --vfr-type: as for encode; HDR is
+#                                              always tone mapped to 8-bit SDR (lossless keeps it). The resolution is about
+#                                              the most common size of the videos, the size of the output
 #   --target-mb <N>                            default 180
 #   --audio <choice>                           as for encode, without untouched; "original bitrate" = the highest of the videos.
 #                                              target-size: Opus 64k mono with --mono yes, else Opus 96k stereo
@@ -55,22 +65,26 @@
 #   --subtitles none|embed|separate|both       default both (embed = mov_text in the MP4, separate = .vtt next to it)
 #   --output-dir <folder>                      default: the folder that contains the library (never inside the library)
 #   --estimate-lossless                        lossless: only print the size estimate (output_mb, input_mb, larger_than_input)
-#   --gpu none|nvenc|qsv|vaapi                 as for encode, Reduce quality and Speed up only; a file uses the GPU only if
-#                                              every video of it can (same size, not rotated, a codec the GPU decodes)
+#   --gpu none|nvenc|qsv|vaapi                 as for encode, only for --mode reduce and speedup; videos of another size, rotated
+#                                              videos and codecs the GPU does not decode are decoded on the CPU
 #
 # Output (stdout): one "key=value" per line, read by the TUI. ffmpeg's own messages go to stderr.
 #   gpu-detect:         gpu_kind (nvenc|qsv|vaapi, empty = no GPU encoder works), gpu_name, gpu_hevc, gpu_av1 (yes|no),
-#                       gpu_note (only when the NVIDIA driver is too old for this FFmpeg)
+#                       gpu_second_kind, gpu_second_name (only when another GPU encodes the codec the first one cannot),
+#                       gpu_note (only when the NVIDIA driver is too old for this FFmpeg), ffmpeg_use=8.1 (only after
+#                       ffmpeg-use 8.1)
+#   ffmpeg-use:         note, or error
 #   probe:              duration_s, video_codec, width, height, pix_fmt, hdr, audio (yes|no), audio_codec, audio_kbps
 #   check-audio:        channels, duration_us, ffmpeg's -progress lines, then correlation, all_mono (yes|no),
 #                       same_left_right (yes|no), text
 #   estimate-lossless:  note, video_mb, audio_mb, output_mb, input_mb, larger_than_input (yes|no)
 #   encode:             note, output, then for every ffmpeg run: step, command, duration_us and ffmpeg's -progress lines
 #                       (out_time_us, fps, speed, progress=continue|end); at the end result (done|failed|cancelled),
-#                       exit_code, size_bytes. --dry-run prints the commands it can know before encoding (allinone: only
+#                       exit_code, size_bytes. --dry-run prints the commands it can know before encoding (whatsapp detailed: only
 #                       the speed-up; its 2-pass depends on the size of the sped-up video).
 #   merge-scan:         probe_count, probe_number, [unreadable], library, video_count, video=<us>|<audio yes|no>|<path in the
 #                       library> per video, total_us, folder_groups, any_audio, any_hdr, highest_audio_kbps,
+#                       above_1080p_one, above_1080p_folder (<W>x<H> of an output file above 1080p, "" if there is none),
 #                       subtitles=<count>|<label>, lossless_one_every, lossless_one_max, lossless_folder_every,
 #                       lossless_folder_max ("" = lossless possible, else the reason), default_output_dir
 #   merge:              probe lines, notes, merge_files, then per part and join: merge_left_s (total seconds left, -1 = not
@@ -78,14 +92,22 @@
 #                       Cancel keeps the finished parts in "<name>.parts" (the same merge again continues there).
 # Exit codes: 0 done, 1 ffmpeg failed, 2 wrong options or video not found, 130 cancelled.
 # Cancel: send SIGTERM (or SIGINT, e.g. Ctrl+C in a terminal) to this script; it stops ffmpeg and deletes the unfinished output,
-# the temporary file of allinone and the 2-pass statistics files it made.
+# the temporary file of whatsapp detailed and the 2-pass statistics files it made.
 
 set -u
 
-CORE_VERSION="0.3.0"
+CORE_VERSION="1.0.0"
 
-# FFmpeg installed by install.sh (static BtbN build) is used first, else the ffmpeg in PATH
-FFMPEG_DIR="${HEVC_FFMPEG_DIR:-$HOME/.local/share/hevc-transcoder/ffmpeg/bin}"
+# FFmpeg installed by install.sh (static BtbN build) is used first, else the ffmpeg in PATH.
+# The folder ffmpeg-8.1 is there only if the user chose FFmpeg 8.1 (ffmpeg-use 8.1); then it goes before the others.
+DATA_DIR="$HOME/.local/share/hevc-transcoder"
+FFMPEG_81_DIR="$DATA_DIR/ffmpeg-8.1"
+FFMPEG_DIR="${HEVC_FFMPEG_DIR:-$DATA_DIR/ffmpeg/bin}"
+FFMPEG_USE=""
+if [ -z "${HEVC_FFMPEG_DIR:-}" ] && [ -x "$FFMPEG_81_DIR/bin/ffmpeg" ]; then
+    FFMPEG_DIR="$FFMPEG_81_DIR/bin"
+    FFMPEG_USE="8.1"
+fi
 if [ -x "$FFMPEG_DIR/ffmpeg" ]; then
     PATH="$FFMPEG_DIR:$PATH"
 fi
@@ -100,9 +122,10 @@ REMOVE_HDR_METADATA_FILTER="sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA
 # Speed-up ratios (same list as Get-SpeedUpRatioList on Windows); from 7x the output is without audio
 SPEED_UP_RATIOS=" 1.25 1.5 1.75 2 2.25 2.5 2.75 3 3.5 4 4.5 5 5.5 6 6.5 7 8 9 10 15 20 "
 
-# The 180 MB target of WhatsApp and All in one: the size math uses 180 x 8000 = 1440000 kbit (the user's math, as on Windows);
-# "under 180 MB" (All in one) compares bytes with 180 x 1024 x 1024 (PowerShell's 180MB)
-SIZE_TARGET_KBIT=1440000
+# The 180 MB target of WhatsApp: the size math uses 180 x 8000 = 1440000 kbit (the user's math, as on Windows);
+# "under 180 MB" (detailed mode) compares bytes with 180 x 1024 x 1024 (PowerShell's 180MB)
+SIZE_TARGET_MB=180
+SIZE_TARGET_KBIT=$((SIZE_TARGET_MB * 8000))
 SIZE_TARGET_BYTES=$((180 * 1024 * 1024))
 
 # SVT-AV1 refuses a target bitrate above 100000 kbit/s ("The target bit rate must be between [0, 100000] kbps", SVT-AV1 4.3).
@@ -110,7 +133,7 @@ SIZE_TARGET_BYTES=$((180 * 1024 * 1024))
 SVT_AV1_MAX_KBPS=100000
 
 # Files this run made that must not stay after a cancel or a failure: the unfinished output, the temporary file of
-# allinone, the 2-pass statistics files
+# whatsapp detailed, the 2-pass statistics files
 CLEANUP_FILES=()
 
 # ===== Small helpers =====
@@ -205,6 +228,9 @@ probe_video() {
 # Reads the options into the OPT_* variables and the video path into INPUT
 parse_options() {
     OPT_MODE="reduce"
+    OPT_WHATSAPP="normal"
+    OPT_TARGET_MB=""
+    OPT_RESOLUTION="1080p"
     OPT_RATIO="2"
     OPT_CODEC="hevc"
     OPT_QUALITY="good"
@@ -220,7 +246,14 @@ parse_options() {
     INPUT=""
     while [ $# -gt 0 ]; do
         case "$1" in
+            --dry-run | --estimate-lossless | --) ;;
+            --*) [ $# -ge 2 ] || die "$1 needs a value" ;;
+        esac
+        case "$1" in
             --mode) OPT_MODE="${2:-}"; shift 2 ;;
+            --whatsapp-mode) OPT_WHATSAPP="${2:-}"; shift 2 ;;
+            --target-mb) OPT_TARGET_MB="${2:-}"; shift 2 ;;
+            --resolution) OPT_RESOLUTION="${2:-}"; shift 2 ;;
             --ratio) OPT_RATIO="${2:-}"; shift 2 ;;
             --codec) OPT_CODEC="${2:-}"; shift 2 ;;
             --quality) OPT_QUALITY="${2:-}"; shift 2 ;;
@@ -247,7 +280,12 @@ parse_options() {
 
 # Checks the option values; sets CRF (0 for lossless) from --quality and --codec
 validate_options() {
-    case "$OPT_MODE" in reduce|whatsapp|speedup|allinone) ;; *) die "--mode must be reduce, whatsapp, speedup or allinone" ;; esac
+    case "$OPT_MODE" in reduce|speedup|whatsapp) ;; *) die "--mode must be reduce, speedup or whatsapp" ;; esac
+    case "$OPT_WHATSAPP" in normal|detailed|size) ;; *) die "--whatsapp-mode must be normal, detailed or size" ;; esac
+    if is_whatsapp_size; then
+        check_target_mb
+    fi
+    case "$OPT_RESOLUTION" in original|1080p) ;; *) die "--resolution must be original or 1080p" ;; esac
     [[ "$SPEED_UP_RATIOS" == *" $OPT_RATIO "* ]] || die "--ratio must be one of$SPEED_UP_RATIOS"
     case "$OPT_CODEC" in hevc|av1) ;; *) die "--codec must be hevc or av1" ;; esac
     case "$OPT_PRESET" in medium|slow) ;; *) die "--preset must be medium or slow" ;; esac
@@ -292,9 +330,22 @@ validate_options() {
     OPT_OUTPUT_DIR="$(realpath -- "$OPT_OUTPUT_DIR")"
 }
 
+is_whatsapp_detailed() {
+    [ "$OPT_MODE" = "whatsapp" ] && [ "$OPT_WHATSAPP" = "detailed" ]
+}
+
+is_whatsapp_size() {
+    [ "$OPT_MODE" = "whatsapp" ] && [ "$OPT_WHATSAPP" = "size" ]
+}
+
+# At most 9 digits, so the size math stays inside 64-bit numbers
+check_target_mb() {
+    [[ "$OPT_TARGET_MB" =~ ^[1-9][0-9]{0,8}$ ]] || die "--target-mb must be a whole number of MB, at least 1"
+}
+
 # true for the modes that speed the video up
 is_speed_up() {
-    [ "$OPT_MODE" = "speedup" ] || [ "$OPT_MODE" = "allinone" ]
+    [ "$OPT_MODE" = "speedup" ] || is_whatsapp_detailed
 }
 
 # true if the sped-up video is made without audio: from 7x the audio is not useful anymore (as Test-SpeedUpWithoutAudio)
@@ -305,11 +356,13 @@ speed_up_without_audio() {
 # Audio filter for the speed-up: atempo, chained so that no atempo is above 2, same as Get-AtempoFilter on Windows
 # (FFmpeg documentation: "tempo greater than 2 will skip some samples rather than blend them in", the fix is to
 # daisy-chain several atempo filters), e.g. 2 = atempo=2, 3 = atempo=1.5,atempo=2, 6.5 = atempo=1.625,atempo=2,atempo=2
+# aresample=first_pts=0: audio that starts later than the video gets silence in front, because atempo speeds up the silence
+# but not a late start time (without it, sound that starts at 1 s would still start at 1 s in a 2x video, not at 0.5 s)
 atempo_filter() {
     awk -v r="$1" 'BEGIN {
         chain = ""
         while (r > 2) { chain = chain ",atempo=2"; r = r / 2 }
-        printf "atempo=%s%s", sprintf("%.15g", r), chain
+        printf "aresample=first_pts=0,atempo=%s%s", sprintf("%.15g", r), chain
     }'
 }
 
@@ -341,6 +394,34 @@ vfr_filter() {
     fi
 }
 
+# The size "W H" of a $1x$2 video at 1080p: the shorter side gets 1080 pixels, the other one keeps the shape (even number, the
+# encoders need it). Prints nothing if the video is not above 1080p
+size_1080p() {
+    local w="$1" h="$2"
+    if [ "$w" -ge "$h" ]; then
+        [ "$h" -gt 1080 ] && echo "$(((w * 1080 + h) / (2 * h) * 2)) 1080"
+    else
+        [ "$w" -gt 1080 ] && echo "1080 $(((h * 1080 + w) / (2 * w) * 2))"
+    fi
+}
+
+# The resolution choice: OUT_W, OUT_H = the size of the output (as stored in the file, before a rotation);
+# SCALE_CPU / SCALE_GPU = "W:H" for the scale filters, "" if the size stays. ffmpeg turns a rotated video (phone) upright when
+# the CPU decodes it, so its sides are swapped there; GPU frames are not turned.
+set_resolution() {
+    local size rotation
+    OUT_W="$(stream_value v:0 width "$INPUT")"; OUT_H="$(stream_value v:0 height "$INPUT")"
+    SCALE_CPU=""; SCALE_GPU=""
+    [ "$OPT_RESOLUTION" = "1080p" ] && [ "$CRF" -ne 0 ] || return 0
+    size="$(size_1080p "$OUT_W" "$OUT_H")"
+    [ -n "$size" ] || return 0
+    echo "note=Resolution: ${OUT_W}x${OUT_H} to ${size/ /x}."
+    OUT_W="${size% *}"; OUT_H="${size#* }"
+    SCALE_GPU="$OUT_W:$OUT_H"; SCALE_CPU="$SCALE_GPU"
+    rotation="$(ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nokey=1:noprint_wrappers=1 "$INPUT" | head -n 1)"
+    case "${rotation#-}" in 90|270) SCALE_CPU="$OUT_H:$OUT_W" ;; esac
+}
+
 # FPS_ARGS (output options) and FPS_FILTER (video filter) for the FPS choice
 #   original = nothing; 60 = -fpsmax 60 (keeps a lower original); 30 / 24 = -r N (exactly N)
 #   vfr / vfrN = -fps_mode vfr + the VFR filter (ffmpeg does not allow -r or -fpsmax together with -fps_mode vfr)
@@ -369,12 +450,15 @@ set_fps() {
     esac
 }
 
-# VIDEO_FILTER: speed-up, tone mapping (HDR -> SDR) and the FPS filter, "" if no filter is needed
+# VIDEO_FILTER: resolution, speed-up, tone mapping (HDR -> SDR) and the FPS filter, "" if no filter is needed
 #   setpts=PTS/ratio = the new timestamps of the faster video, exact for every ratio (a rounded multiplier like
 #   setpts=0.333*PTS for 3x made the video 0.1% shorter than the audio on Windows); the "VFR cap" goes after it,
 #   so it caps the frame rate of the sped-up video
 set_video_filter() {
     local filters=()
+    if [ -n "$SCALE_CPU" ]; then
+        filters+=("scale=$SCALE_CPU")
+    fi
     if is_speed_up; then
         filters+=("setpts=PTS/$OPT_RATIO")
     fi
@@ -387,23 +471,47 @@ set_video_filter() {
     VIDEO_FILTER="$(IFS=,; echo "${filters[*]}")"
 }
 
-# SVT-AV1 preset for the preset choice: medium = 6, slow = 4 (SVT-AV1 docs: 4-6 = balance of speed and efficiency)
-svt_preset() {
-    if [ "$OPT_PRESET" = "slow" ]; then echo 4; else echo 6; fi
+# Limits of SVT-AV1 for a video of $1 frames per second ("N/D"), $2 x $3 pixels, $4 = crf | 2pass (tested with 4.3):
+#   SVT_PRESET    medium = 6, slow = 4 (SVT-AV1 docs: 4-6 = balance of speed and efficiency); above 21012480 pixels (8K)
+#                 SVT-AV1 stops with preset 4, so slow = 5 there
+#   SVT_PARAMS    tune=0 = visual quality, keyint=5s = a keyframe every 5 s (without it one every 5-16 s, uneven frame times
+#                 make the gap longer, so seeking is slow)
+#   SVT_FPS_ARGS  SVT-AV1 stops above 240 fps (slow motion; browser recordings, their uneven frame times count as 1000 fps):
+#                 crf: the encoder is told 240 fps, every frame keeps its time
+#                 2pass: at most 240 fps, because a wrong frame rate would miss the target size
+set_svt_limits() {
+    local rate="${1:-0/1}" numerator denominator
+    SVT_PRESET=6
+    SVT_PARAMS="tune=0:keyint=5s"
+    SVT_FPS_ARGS=()
+    if [ "$OPT_PRESET" = "slow" ]; then
+        SVT_PRESET=4
+        [ $((${2:-0} * ${3:-0})) -gt 21012480 ] && SVT_PRESET=5
+    fi
+    # The other FPS choices already make 60 fps or less
+    case "$OPT_FPS" in original|vfr) ;; *) return ;; esac
+    numerator="${rate%/*}"; denominator="${rate#*/}"
+    [ "$numerator" -gt $((240 * denominator)) ] || return 0
+    # ffmpeg does not allow -fpsmax together with -fps_mode vfr
+    if [ "$4" = "2pass" ] && [ "$OPT_FPS" = "original" ]; then
+        SVT_FPS_ARGS=(-fpsmax 240)
+    else
+        SVT_PARAMS+=":fps-num=240:fps-denom=1"
+    fi
 }
 
 # ENCODER_ARGS for the codec and quality
 #   HEVC lossless: libx265 lossless=1 (-crf 0 is NOT lossless in x265), the source pixel format is kept
 #   HEVC: libx265 -crf N -preset medium|slow, 8-bit (yuv420p), 10-bit (yuv420p10le) when HDR is kept
-#   AV1:  libsvtav1 -crf N, preset 6 (medium) or 4 (slow) (SVT-AV1 docs: 4-6 = balance of speed and efficiency),
-#         tune=0 = visual quality, keyint=5s = a keyframe every 5 s (default 2-3 s is "quite short", ffmpeg AV1 wiki)
+#   AV1:  libsvtav1 -crf N, preset and parameters from set_svt_limits
 set_encoder_args() {
     local pixelFormat="yuv420p"
     if [ "$HDR_MODE" = "keep" ]; then
         pixelFormat="yuv420p10le"
     fi
     if [ "$OPT_CODEC" = "av1" ]; then
-        ENCODER_ARGS=(-c:v libsvtav1 -crf "$CRF" -preset "$(svt_preset)" -pix_fmt "$pixelFormat" -svtav1-params tune=0:keyint=5s)
+        set_svt_limits "$(stream_value v:0 r_frame_rate "$INPUT")" "$OUT_W" "$OUT_H" crf
+        ENCODER_ARGS=(-c:v libsvtav1 -crf "$CRF" -preset "$SVT_PRESET" -pix_fmt "$pixelFormat" -svtav1-params "$SVT_PARAMS")
     elif [ "$CRF" -eq 0 ]; then
         ENCODER_ARGS=(-vcodec libx265 -x265-params lossless=1 -preset "$OPT_PRESET")
     else
@@ -488,7 +596,7 @@ set_audio_args() {
     fi
 }
 
-# Audio of a 2-pass to 180 MB (WhatsApp, All in one), same as Get-SizeTargetAudio on Windows: Opus 64k mono when mono is
+# Audio of a 2-pass to 180 MB (WhatsApp), same as Get-SizeTargetAudio on Windows: Opus 64k mono when mono is
 # chosen or the source is mono (left and right the same), else Opus 96k stereo; the size math subtracts its bitrate.
 # (AAC 128k is not used: Opus keeps the same quality with fewer bits, so the video gets more of the 180 MB.)
 # Arguments: the video (or the sped-up temporary file), mono (yes|no). Sets AUDIO_ARGS and AUDIO_KBPS.
@@ -517,7 +625,7 @@ set_output_path() {
     OUTPUT="$(unique_output_path "$OPT_OUTPUT_DIR" "$baseName")"
 }
 
-# Free name for the temporary file of All in one in the output folder: temp.mp4, else temp(1).mp4 ... (as Get-TempFilename)
+# Free name for the temporary file of WhatsApp detailed in the output folder: temp.mp4, else temp(1).mp4 ... (as Get-TempFilename)
 unique_temp_path() {
     local path="$1/temp.mp4" number=1
     while [ -e "$path" ]; do
@@ -527,7 +635,7 @@ unique_temp_path() {
     echo "$path"
 }
 
-# The encode command of Reduce quality into CMD (same order of options as on Windows), output file = $1
+# The encode command of Reduce File Size into CMD (same order of options as on Windows), output file = $1
 # -nostdin: ffmpeg must not read keys from the terminal; -n: never overwrite a file;
 # -progress pipe:1: progress as key=value lines on stdout for the TUI; -nostats: no progress line on stderr
 build_encode_command() {
@@ -564,7 +672,7 @@ build_speed_up_command() {
     CMD+=("${TAG_ARGS[@]}" -movflags +faststart "$target")
 }
 
-# Audio of Speed up and step 1 of All in one: the chosen audio, or none from 7x
+# Audio of Reduce with Speed Up and step 1 of WhatsApp detailed: the chosen audio, or none from 7x
 set_speed_up_audio() {
     if speed_up_without_audio; then
         echo "note=Speed up ${OPT_RATIO}x: the output is without audio (7x and more)."
@@ -584,10 +692,9 @@ speed_up_duration_us() {
 # Same rules as the Intel GPU path on Windows (ReduceVideoQuality.ps1, Merger.ps1), for NVIDIA (NVENC), Intel (QSV) and
 # AMD or Intel (VAAPI):
 #   full GPU transcode: decode, filters and encode on the GPU, the frames stay in GPU memory
-#   CPU only: Lossless, every 2-pass (WhatsApp, step 2 of All in one, Target size merge)
-#   the GPU path only decodes H.264, HEVC, MPEG-2, VP9 and AV1 (Windows list); other video is encoded on the CPU
-#   fallback: if the GPU encode fails or writes no video frames, the same encode runs on the CPU
-GPU_DECODE_CODECS=" h264 hevc mpeg2video vp9 av1 "
+#   CPU only: Lossless, every 2-pass (WhatsApp normal and size, step 2 of WhatsApp detailed, Target size merge)
+#   video the GPU does not decode (gpu_decodes): the CPU decodes and filters it, the GPU encodes it
+#   fallback: full GPU transcode -> CPU decodes, GPU encodes -> all on the CPU
 # shortcut: VAAPI uses the first render node; a PC with 2 GPUs may need another one (a --gpu-device option would add it)
 VAAPI_DEVICE="/dev/dri/renderD128"
 
@@ -623,20 +730,34 @@ gpu_name() {
 }
 
 # gpu-detect: the first GPU whose test encode works, in the order NVENC, QSV (Intel), VAAPI (AMD, also Intel).
-# Prints gpu_kind (nvenc|qsv|vaapi, "" = none), gpu_name, gpu_hevc and gpu_av1 (yes|no: the test encode of that codec worked),
-# and gpu_note when an NVIDIA GPU is there but its driver is older than this FFmpeg needs (FFmpeg 9.1 = NVENC API 13.1 =
-# driver 610 or newer, tested: driver 580 fails, FFmpeg 8.1 works with it)
+# Prints gpu_kind (nvenc|qsv|vaapi, "" = none), gpu_name, gpu_hevc and gpu_av1 (yes|no: the test encode of that codec worked).
+# If it encodes only one of the codecs, the next GPUs are tried for the other one (gpu_second_kind, gpu_second_name), so a codec
+# runs on the CPU only if no GPU of the PC encodes it. Also prints gpu_note when an NVIDIA GPU is there but its driver is
+# older than this FFmpeg needs (FFmpeg 9.1 = NVENC API 13.1 = driver 610 or newer, tested: driver 580 fails, FFmpeg 8.1
+# works with it)
 gpu_detect() {
-    local kind hevc av1 driverLine
+    local kind hevc av1 driverLine missing="" advice="Update the NVIDIA driver, or choose FFmpeg 8.1 in the settings of the app, to use NVENC."
+    if [ -n "$FFMPEG_USE" ]; then
+        echo "ffmpeg_use=$FFMPEG_USE"
+        advice="Update the NVIDIA driver to use NVENC."
+    fi
     for kind in nvenc qsv vaapi; do
         if [ "$kind" = "vaapi" ] && [ ! -e "$VAAPI_DEVICE" ]; then
+            continue
+        fi
+        if [ -n "$missing" ]; then
+            if gpu_test_encode "$kind" "$missing"; then
+                echo "gpu_second_kind=$kind"
+                echo "gpu_second_name=$(gpu_name "$kind")"
+                return 0
+            fi
             continue
         fi
         hevc="no"; av1="no"
         gpu_test_encode "$kind" hevc && hevc="yes"
         if [ "$kind" = "nvenc" ] && [ "$hevc" = "no" ]; then
             driverLine="$(grep -m 1 -e 'required nvenc API version' -e 'minimum required Nvidia driver' <<<"$GPU_TEST_ERROR" | sed 's/^\[[^]]*\] //')"
-            [ -n "$driverLine" ] && echo "gpu_note=NVIDIA GPU found, but its driver is too old for this FFmpeg: $driverLine Update the NVIDIA driver to use NVENC."
+            [ -n "$driverLine" ] && echo "gpu_note=NVIDIA GPU found, but its driver is too old for this FFmpeg: $driverLine $advice"
         fi
         gpu_test_encode "$kind" av1 && av1="yes"
         if [ "$hevc" = "yes" ] || [ "$av1" = "yes" ]; then
@@ -644,16 +765,36 @@ gpu_detect() {
             echo "gpu_name=$(gpu_name "$kind")"
             echo "gpu_hevc=$hevc"
             echo "gpu_av1=$av1"
-            return 0
+            [ "$hevc" = "yes" ] || missing="hevc"
+            [ "$av1" = "yes" ] || missing="av1"
+            [ -n "$missing" ] || return 0
         fi
     done
+    [ -z "$missing" ] || return 0
     echo "gpu_kind="
     echo "gpu_hevc=no"
     echo "gpu_av1=no"
 }
 
-# GPU_INPUT_ARGS: decode file $1 on the GPU and keep the frames in GPU memory
+# yes if the GPU decodes video codec $1. Every other codec: the CPU decodes, the GPU encodes.
+#   All GPUs: H.264, HEVC, MPEG-2, VP9, AV1. NVIDIA also MPEG-4, VC-1 and VP8 (same picture as the CPU decoder on a Tesla T4).
+#   Not MPEG-1 and WMV3: NVIDIA decodes them, but some test files had a different picture without any error.
+#   Intel stays with the first list: with -hwaccel qsv and a codec it cannot decode, ffmpeg wrote no frames or hung (Windows).
+#   A video the GPU cannot decode after all (e.g. 10-bit H.264) fails at once and goes the CPU decode way too.
+#   shortcut: VAAPI has the first list too, AMD and Intel drivers differ for the old codecs; extend it after a test on one
+gpu_decodes() {
+    case "$1" in
+        h264|hevc|mpeg2video|vp9|av1) echo "yes" ;;
+        mpeg4|vc1|vp8) if [ "$OPT_GPU" = "nvenc" ]; then echo "yes"; else echo "no"; fi ;;
+        *) echo "no" ;;
+    esac
+}
+
+# GPU_INPUT_ARGS for file $1: $2 = yes: decode on the GPU and keep the frames in GPU memory; no: decode on the CPU
 set_gpu_input_args() {
+    GPU_INPUT_ARGS=(-i "$1")
+    [ "$OPT_GPU" = "vaapi" ] && GPU_INPUT_ARGS=(-init_hw_device "vaapi=va:$VAAPI_DEVICE" -filter_hw_device va -i "$1")
+    [ "$2" = "yes" ] || return 0
     case "$OPT_GPU" in
         nvenc) GPU_INPUT_ARGS=(-hwaccel cuda -hwaccel_output_format cuda -i "$1") ;;
         qsv) GPU_INPUT_ARGS=(-hwaccel qsv -hwaccel_output_format qsv -i "$1") ;;
@@ -662,7 +803,17 @@ set_gpu_input_args() {
     esac
 }
 
-# The video filter of the GPU path ($1 speed-up filter or "", $2 hdr mode sdr|keep|tonemap, $3 FPS filter or ""):
+# The video filter when the CPU decodes and the GPU encodes: the filter of the CPU path ($1, or ""), then the pixel format of
+# the GPU encoders ($2 hdr mode: keep = 10-bit). NVENC and QSV take frames from normal memory, VAAPI needs hwupload.
+gpu_upload_filter() {
+    local format="nv12"
+    [ "$2" = "keep" ] && format="p010"
+    [ "$OPT_GPU" = "vaapi" ] && format+=",hwupload"
+    echo "${1:+$1,}format=$format"
+}
+
+# The video filter of the GPU path ($1 speed-up filter or "", $2 hdr mode sdr|keep|tonemap, $3 FPS filter or "", $4 new size
+# "W:H" or ""):
 #   8-bit: scale_cuda / vpp_qsv / scale_vaapi with format=nv12; HDR kept: format=p010 (10-bit)
 #   tone mapping HDR -> SDR (BT.709) on the GPU: vpp_qsv tonemap=1 (as Windows), tonemap_vaapi (HDR10 input only).
 #   NVENC: FFmpeg has no CUDA tone mapping, so the frames are copied to normal memory (hwdownload), tone mapped on the CPU
@@ -671,29 +822,31 @@ set_gpu_input_args() {
 #   "VFR cap" (fps + mpdecimate) cannot run on GPU frames: hwdownload, the filter on the CPU, then the encoder takes the
 #   frames from normal memory (NVENC, QSV) or hwupload puts them back on the GPU (VAAPI)
 gpu_video_filter() {
-    local speedFilter="$1" hdrMode="$2" fpsFilter="$3" filters=() format="nv12" onGpu="yes"
+    local speedFilter="$1" hdrMode="$2" fpsFilter="$3" size="${4:+$4:}" filters=() format="nv12" onGpu="yes" vppSize=""
+    [ -n "$size" ] && vppSize="w=${4%:*}:h=${4#*:}:"
     [ -n "$speedFilter" ] && filters+=("$speedFilter")
     [ "$hdrMode" = "keep" ] && format="p010"
     case "$OPT_GPU" in
         nvenc)
             if [ "$hdrMode" = "tonemap" ]; then
-                filters+=("scale_cuda=format=p010" "hwdownload" "format=p010" "$TONEMAP_FILTER")
+                filters+=("scale_cuda=${size}format=p010" "hwdownload" "format=p010" "$TONEMAP_FILTER")
                 format="yuv420p"
                 onGpu="no"
             else
-                filters+=("scale_cuda=format=$format")
+                filters+=("scale_cuda=${size}format=$format")
             fi ;;
         qsv)
             if [ "$hdrMode" = "tonemap" ]; then
-                filters+=("vpp_qsv=tonemap=1:format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709")
+                filters+=("vpp_qsv=${vppSize}tonemap=1:format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709")
             else
-                filters+=("vpp_qsv=format=$format")
+                filters+=("vpp_qsv=${vppSize}format=$format")
             fi ;;
         vaapi)
             if [ "$hdrMode" = "tonemap" ]; then
+                [ -n "$size" ] && filters+=("scale_vaapi=${size}format=p010")
                 filters+=("tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709")
             else
-                filters+=("scale_vaapi=format=$format")
+                filters+=("scale_vaapi=${size}format=$format")
             fi ;;
     esac
     [ "$hdrMode" = "tonemap" ] && filters+=("$REMOVE_HDR_METADATA_FILTER")
@@ -749,43 +902,69 @@ set_gpu_encoder_args() {
     fi
 }
 
+# The lowest HEVC level (from 3.1) for the picture size $1x$2 and the frame rate $3 ("N/D").
+# H.265 table A.9, level:most pixels of a picture:most pixels per second
+hevc_level() {
+    awk -v w="$1" -v h="$2" -v rate="$3" 'BEGIN {
+        split(rate, r, "/")
+        picture = int((w + 15) / 16) * 16 * int((h + 15) / 16) * 16
+        perSecond = picture * r[1] / (r[2] ? r[2] : 1)
+        count = split("3.1:983040:33177600 4:2228224:66846720 4.1:2228224:133693440 5:8912896:267386880 5.1:8912896:534773760 5.2:8912896:1069547520 6.1:35651584:2139095040", levels, " ")
+        for (n = 1; n <= count; n++) {
+            split(levels[n], l, ":")
+            if (picture <= l[2] && perSecond <= l[3]) { print l[1]; exit }
+        }
+        print "6.2"
+    }'
+}
+
 # yes if FPS_ARGS make a VFR output
 fps_is_vfr() {
     if [[ " ${FPS_ARGS[*]} " == *" -fps_mode vfr "* ]]; then echo "yes"; else echo "no"; fi
 }
 
-# USE_GPU: yes if the video of this encode runs on the GPU (--gpu), else no, with a note why (as Get-UseGpu on Windows)
+# USE_GPU: yes if the GPU encodes this video (--gpu), else no, with a note why
+# GPU_DECODES: yes if the GPU also decodes it (full GPU transcode)
 set_use_gpu() {
     local codec
     USE_GPU="no"
-    if [ "$OPT_GPU" = "none" ] || [ "$OPT_MODE" = "whatsapp" ]; then
+    if [ "$OPT_GPU" = "none" ] || { [ "$OPT_MODE" = "whatsapp" ] && ! is_whatsapp_detailed; }; then
         return
     fi
     if [ "$CRF" -eq 0 ]; then
         echo "note=Lossless runs on the CPU only (libx265, every frame bit-identical)."
         return
     fi
-    codec="$(stream_value v:0 codec_name "$INPUT")"
-    if [[ "$GPU_DECODE_CODECS" != *" $codec "* ]]; then
-        echo "note=GPU decoding is only used for H.264, HEVC, MPEG-2, VP9 and AV1 video. This video is $codec, using full software transcode ($(cpu_encoder_name))."
-        return
-    fi
     USE_GPU="yes"
+    codec="$(stream_value v:0 codec_name "$INPUT")"
+    GPU_DECODES="$(gpu_decodes "$codec")"
+    if [ "$GPU_DECODES" = "no" ]; then
+        echo "note=The GPU does not decode $codec video: the CPU decodes it, the GPU encodes it ($(gpu_encoder_name))."
+    fi
 }
 
-# GPU_CMD: the command builder $1 (build_encode_command or build_speed_up_command) with the GPU input, filter and encoder,
-# output file $2; CMD is then made again for the CPU (the fallback)
+# The commands of a GPU encode, from the command builder $1 (build_encode_command or build_speed_up_command), output file $2:
+#   GPU_CMD = decode, filter and encode on the GPU (only if GPU_DECODES=yes)
+#   GPU_ENCODE_CMD = decode and filter on the CPU, encode on the GPU
+#   CMD = made again for the CPU
 build_gpu_command() {
     local builder="$1" target="$2" speedFilter=""
     local cpuInput=("${INPUT_ARGS[@]}") cpuFilter="$VIDEO_FILTER" cpuEncoder=("${ENCODER_ARGS[@]}")
     is_speed_up && speedFilter="setpts=PTS/$OPT_RATIO"
-    set_gpu_input_args "$INPUT"
-    INPUT_ARGS=("${GPU_INPUT_ARGS[@]}")
-    VIDEO_FILTER="$(gpu_video_filter "$speedFilter" "$HDR_MODE" "$FPS_FILTER")"
     set_gpu_encoder_args "$HDR_MODE" "$(fps_is_vfr)"
     ENCODER_ARGS=("${GPU_ENCODER_ARGS[@]}")
+    if [ "$GPU_DECODES" = "yes" ]; then
+        set_gpu_input_args "$INPUT" yes
+        INPUT_ARGS=("${GPU_INPUT_ARGS[@]}")
+        VIDEO_FILTER="$(gpu_video_filter "$speedFilter" "$HDR_MODE" "$FPS_FILTER" "$SCALE_GPU")"
+        "$builder" "$target"
+        GPU_CMD=("${CMD[@]}")
+    fi
+    set_gpu_input_args "$INPUT" no
+    INPUT_ARGS=("${GPU_INPUT_ARGS[@]}")
+    VIDEO_FILTER="$(gpu_upload_filter "$cpuFilter" "$HDR_MODE")"
     "$builder" "$target"
-    GPU_CMD=("${CMD[@]}")
+    GPU_ENCODE_CMD=("${CMD[@]}")
     INPUT_ARGS=("${cpuInput[@]}")
     VIDEO_FILTER="$cpuFilter"
     ENCODER_ARGS=("${cpuEncoder[@]}")
@@ -798,32 +977,47 @@ video_frame_count() {
     ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of csv=p=0 "$1" 2>/dev/null | head -n 1 | cut -d, -f1
 }
 
-# Runs GPU_CMD (USE_GPU=yes), and CMD on the CPU if that fails (exit code not 0, or no video frames: Windows tests had
-# 0 frames with exit code 0 for video the GPU cannot decode). $1 step text, $2 duration in microseconds, $3 output file
-# (deleted before the CPU run). --dry-run prints both commands.
-run_with_fallback() {
-    local stepText="$1" durationUs="$2" target="$3" exitCode frames
-    if [ "$USE_GPU" = "yes" ]; then
-        run_ffmpeg "$stepText (video on the GPU, full $(gpu_kind_text "$OPT_GPU") transcode)" "$durationUs" "${GPU_CMD[@]}"
-        exitCode=$?
-        if [ "$OPT_DRY_RUN" = "yes" ]; then
-            run_ffmpeg "$stepText (video on the CPU, only if the GPU encode fails)" "$durationUs" "${CMD[@]}"
-            return 0
-        fi
-        if [ "$exitCode" -eq 0 ]; then
-            frames="$(video_frame_count "$target")"
-            if [[ "$frames" =~ ^[0-9]+$ ]] && [ "$frames" -gt 0 ]; then
-                return 0
-            fi
-            echo "note=GPU encode wrote no video frames, switching to full software transcode ($(cpu_encoder_name))."
-        else
-            echo "note=GPU encode failed (ffmpeg exit code $exitCode), switching to full software transcode ($(cpu_encoder_name))."
-        fi
-        rm -f -- "$target"
-        run_ffmpeg "$stepText (video on the CPU, the GPU encode failed)" "$durationUs" "${CMD[@]}"
+# Why a GPU encode did not work ($1 exit code, $2 output file), "" if it worked. No video frames counts as failed too:
+# Windows tests had 0 frames with exit code 0 for video the GPU cannot decode.
+gpu_encode_problem() {
+    local frames
+    if [ "$1" -ne 0 ]; then
+        echo "GPU encode failed (ffmpeg exit code $1)"
         return
     fi
-    run_ffmpeg "$stepText (video on the CPU)" "$durationUs" "${CMD[@]}"
+    frames="$(video_frame_count "$2")"
+    [[ "$frames" =~ ^[0-9]+$ ]] && [ "$frames" -gt 0 ] || echo "GPU encode wrote no video frames"
+}
+
+# Runs the encode: full GPU transcode (GPU_CMD), if that fails or cannot be used the CPU decodes and the GPU encodes
+# (GPU_ENCODE_CMD), if that fails all on the CPU (CMD). $1 step text, $2 duration in microseconds, $3 output file (deleted
+# before the next try). --dry-run prints every command.
+run_with_fallback() {
+    local stepText="$1" durationUs="$2" target="$3" exitCode problem way wayText next cpuText="video on the CPU" command=()
+    if [ "$USE_GPU" = "yes" ]; then
+        for way in full encode; do
+            if [ "$way" = "full" ]; then
+                [ "$GPU_DECODES" = "yes" ] || continue
+                command=("${GPU_CMD[@]}")
+                wayText="video on the GPU, full $(gpu_kind_text "$OPT_GPU") transcode"
+                next="trying again: the CPU decodes, the GPU encodes"
+            else
+                command=("${GPU_ENCODE_CMD[@]}")
+                wayText="the CPU decodes, the GPU encodes"
+                next="switching to full software transcode ($(cpu_encoder_name))"
+            fi
+            run_ffmpeg "$stepText ($wayText)" "$durationUs" "${command[@]}"
+            exitCode=$?
+            [ "$OPT_DRY_RUN" = "yes" ] && continue
+            problem="$(gpu_encode_problem "$exitCode" "$target")"
+            [ -n "$problem" ] || return 0
+            echo "note=$problem, $next."
+            rm -f -- "$target"
+        done
+        cpuText="video on the CPU, the GPU encode failed"
+        [ "$OPT_DRY_RUN" = "yes" ] && cpuText="video on the CPU, only if the GPU encode fails"
+    fi
+    run_ffmpeg "$stepText ($cpuText)" "$durationUs" "${CMD[@]}"
 }
 
 # ===== encode =====
@@ -869,11 +1063,12 @@ run_two_pass() {
         pixelFormat="yuv420p10le"
     fi
     if [ "$OPT_CODEC" = "av1" ] && [ "$videoKbps" -gt "$SVT_AV1_MAX_KBPS" ]; then
-        echo "note=SVT-AV1 takes at most $SVT_AV1_MAX_KBPS kbit/s (the 180MB math gives ${videoKbps}k), so the output is smaller than 180MB."
+        echo "note=SVT-AV1 takes at most $SVT_AV1_MAX_KBPS kbit/s (the ${SIZE_TARGET_MB}MB math gives ${videoKbps}k), so the output is smaller than ${SIZE_TARGET_MB}MB."
         videoKbps="$SVT_AV1_MAX_KBPS"
     fi
     if [ "$OPT_CODEC" = "av1" ]; then
-        encoderArgs=(-c:v libsvtav1 -b:v "${videoKbps}k" -preset "$(svt_preset)" -pix_fmt "$pixelFormat" -svtav1-params tune=0:keyint=5s)
+        set_svt_limits "$(stream_value v:0 r_frame_rate "$source")" "$OUT_W" "$OUT_H" 2pass
+        encoderArgs=(-c:v libsvtav1 -b:v "${videoKbps}k" -preset "$SVT_PRESET" -pix_fmt "$pixelFormat" -svtav1-params "$SVT_PARAMS" "${SVT_FPS_ARGS[@]}")
         pass1Args=(-pass 1)
         pass2Args=(-pass 2)
     else
@@ -947,7 +1142,7 @@ finish_encode() {
     exit 0
 }
 
-# Reduce quality: one encode at the chosen quality
+# Reduce File Size: one encode at the chosen quality
 encode_reduce() {
     set_audio_args "$INPUT" "$OPT_AUDIO" "$OPT_MONO"
     if [ "$CRF" -eq 0 ]; then
@@ -960,26 +1155,32 @@ encode_reduce() {
     build_encode_command "$OUTPUT"
     [ "$USE_GPU" = "yes" ] && build_gpu_command build_encode_command "$OUTPUT"
     CLEANUP_FILES+=("$OUTPUT")
-    run_with_fallback "Reduce quality" "$(to_microseconds "$(duration_seconds "$INPUT")")" "$OUTPUT"
+    run_with_fallback "Reduce File Size" "$(to_microseconds "$(duration_seconds "$INPUT")")" "$OUTPUT"
     finish_encode $?
 }
 
-# WhatsApp 180 MB (WhatsApp-VideoQuality on Windows): 2-pass to exactly 180 MB, CPU only.
-# Video kbit/s = floor(1440000 / duration in whole seconds) - audio kbit/s (the user's math). The quality option is not used.
+# WhatsApp 180MB, normal (WhatsApp-VideoQuality on Windows): 2-pass to exactly 180 MB, CPU only; size: to exactly --target-mb MB.
+# Video kbit/s = floor(MB x 8000 / duration in whole seconds) - audio kbit/s (180 MB = 1440000 kbit). The quality option is not
+# used.
 encode_whatsapp() {
     local duration videoKbps
     duration="$(whole_seconds "$INPUT")"
-    [ "$duration" -gt 0 ] || die "the video is shorter than 1 second; the 180 MB math needs its duration in whole seconds"
+    [ "$duration" -gt 0 ] || die "the video is shorter than 1 second; the size math needs its duration in whole seconds"
     set_size_target_audio "$INPUT" "$OPT_MONO"
+    if is_whatsapp_size; then
+        SIZE_TARGET_MB="$OPT_TARGET_MB"
+        SIZE_TARGET_KBIT=$((SIZE_TARGET_MB * 8000))
+    fi
     videoKbps=$((SIZE_TARGET_KBIT / duration - AUDIO_KBPS))
-    [ "$videoKbps" -gt 0 ] || die "the video is too long for 180 MB: $duration s leaves no bitrate for the video"
-    echo "note=2-pass encoding on CPU only ($(cpu_encoder_name)): only 2-pass hits the 180MB target exactly. This takes longer than a normal encode."
+    [ "$videoKbps" -gt 0 ] || die "$SIZE_TARGET_MB MB is too small for $duration s of video (the audio alone needs $AUDIO_KBPS kbit/s), at least $((((AUDIO_KBPS + 1) * duration + 7999) / 8000)) MB"
+    echo "note=Video bitrate: $SIZE_TARGET_MB MB x 8000 / $duration s - $AUDIO_KBPS (audio) = $videoKbps kbit/s."
+    echo "note=2-pass encoding on CPU only ($(cpu_encoder_name)): only 2-pass hits the ${SIZE_TARGET_MB}MB target exactly. This takes longer than a normal encode."
     CLEANUP_FILES+=("$OUTPUT")
-    run_two_pass "$INPUT" "$videoKbps" "2-pass to 180MB" "$(to_microseconds "$(duration_seconds "$INPUT")")"
+    run_two_pass "$INPUT" "$videoKbps" "2-pass to ${SIZE_TARGET_MB}MB" "$(to_microseconds "$(duration_seconds "$INPUT")")"
     finish_encode $?
 }
 
-# Speed up (SpeedUp-Video on Windows): faster video and audio at the chosen quality
+# Reduce with Speed Up (SpeedUp-Video on Windows): faster video and audio at the chosen quality
 encode_speed_up() {
     set_speed_up_audio
     build_speed_up_command "$OUTPUT"
@@ -989,11 +1190,12 @@ encode_speed_up() {
     finish_encode $?
 }
 
-# All in one (AllInOne on Windows): the speed-up goes into a temporary file in the output folder; under 180 MB it becomes the
-# output, otherwise a 2-pass to 180 MB is made from it. The temporary file is deleted at the end (also on cancel or failure).
+# WhatsApp 180MB, detailed (AllInOne in ReduceVideoQuality.ps1): the speed-up goes into a temporary file in the output
+# folder; under 180 MB it becomes the output, otherwise a 2-pass to 180 MB is made from it. The temporary file is deleted at
+# the end (also on cancel or failure).
 #   The FPS filter and the tone mapping were done in step 1; step 2 repeats only the FPS output options (VFR needs them,
 #   otherwise ffmpeg makes the video constant frame rate again) and keeps 8-bit or 10-bit (HDR kept).
-encode_all_in_one() {
+encode_whatsapp_detailed() {
     local temp exitCode duration videoKbps
     temp="$(unique_temp_path "$OPT_OUTPUT_DIR")"
     set_speed_up_audio
@@ -1039,6 +1241,7 @@ encode_video() {
     parse_options "$@"
     set_hdr_mode
     set_fps
+    set_resolution
     set_video_filter
     set_encoder_args
     TAG_ARGS=()
@@ -1053,9 +1256,8 @@ encode_video() {
     trap cancel_encode INT TERM
     case "$OPT_MODE" in
         reduce) encode_reduce ;;
-        whatsapp) encode_whatsapp ;;
         speedup) encode_speed_up ;;
-        allinone) encode_all_in_one ;;
+        whatsapp) if is_whatsapp_detailed; then encode_whatsapp_detailed; else encode_whatsapp; fi ;;
     esac
 }
 
@@ -1206,6 +1408,7 @@ estimate_lossless() {
     [ "$CRF" -eq 0 ] || die "estimate-lossless needs --quality lossless"
     set_hdr_mode
     set_fps
+    set_resolution
     set_video_filter
     set_audio_args "$INPUT" "$OPT_AUDIO" "$OPT_MONO"
     local duration filterArgs=() video
@@ -1222,7 +1425,7 @@ estimate_lossless() {
     }'
 }
 
-# ===== merge-scan, merge: Merge library (same rules as Merger.ps1 and the Merge Library tab on Windows) =====
+# ===== merge-scan, merge: Merge Library (same rules as Merger.ps1 and the Merge Library tab on Windows) =====
 #
 # How a merge works (tested on Windows: a single ffmpeg over all source files breaks when their audio differs, e.g. 44.1 and 48 kHz):
 #   1. Every video is encoded on its own into a part file in "<output name>.parts" next to the output: the video (HEVC or AV1)
@@ -1420,6 +1623,19 @@ most_common() {
         END { best = order[0]; for (i = 1; i < n; i++) if (count[order[i]] > count[best]) best = order[i]; print best }'
 }
 
+# The most common size of the first output file above 1080p ("<W>x<H>", "" if there is none); $1 = yes: one file per folder
+merge_above_1080p() {
+    local g i size sizes videos
+    merge_groups "$1"
+    for g in "${!G_NAME[@]}"; do
+        sizes=()
+        read -r -a videos <<<"${G_VIDEOS[g]}"
+        for i in "${videos[@]}"; do sizes+=("${M_W[i]}x${M_H[i]}"); done
+        size="$(most_common "${sizes[@]}")"
+        if [ -n "$(size_1080p "${size%x*}" "${size#*x}")" ]; then echo "$size"; return; fi
+    done
+}
+
 # "" if lossless is possible for the videos (indexes), else the reason, e.g.
 # "the videos have different sizes: 1280x720 (147 videos), 1920x1080 (1 video)". Lossless keeps every pixel, so the videos
 # must have the same size, pixel shape, pixel format and colour transfer; with $1 = yes (every frame kept) also the same frame rate.
@@ -1546,7 +1762,7 @@ merge_folder_video_names() {
     done
 }
 
-# merge-scan <library>: everything the Merge library tab shows before the options (key=value lines, see the help)
+# merge-scan <library>: everything the Merge Library tab shows before the options (key=value lines, see the help)
 merge_scan() {
     [ -d "${1:-}" ] || die "folder not found: ${1:-}"
     LIBRARY="$(realpath -- "$1")"
@@ -1584,6 +1800,8 @@ merge_scan() {
     for label in "${labelOrder[@]}"; do
         echo "subtitles=${labelCount[$label]}|$label"
     done
+    echo "above_1080p_one=$(merge_above_1080p no)"
+    echo "above_1080p_folder=$(merge_above_1080p yes)"
     echo "lossless_one_every=$(merge_lossless_problem_of no yes)"
     echo "lossless_one_max=$(merge_lossless_problem_of no no)"
     echo "lossless_folder_every=$(merge_lossless_problem_of yes yes)"
@@ -1593,11 +1811,15 @@ merge_scan() {
 
 # Reads the options of merge into the OPT_* variables and the library folder into LIBRARY
 parse_merge_options() {
-    OPT_MODE="reduce"; OPT_RATIO="2"; OPT_CODEC="hevc"; OPT_QUALITY="good"; OPT_PRESET="medium"; OPT_FPS="original"
+    OPT_MODE="reduce"; OPT_WHATSAPP="normal"; OPT_RATIO="2"; OPT_CODEC="hevc"; OPT_QUALITY="good"; OPT_PRESET="medium"; OPT_FPS="original"
     OPT_VFR_TYPE="movie"; OPT_AUDIO="opus-96"; OPT_MONO="no"; OPT_OUTPUT_DIR=""; OPT_DRY_RUN="no"; OPT_HDR="tonemap"
-    OPT_TARGET_MB="180"; OPT_PER_FOLDER="no"; OPT_SUBTITLES="both"; OPT_ESTIMATE="no"; OPT_GPU="none"
+    OPT_TARGET_MB="180"; OPT_PER_FOLDER="no"; OPT_SUBTITLES="both"; OPT_ESTIMATE="no"; OPT_GPU="none"; OPT_RESOLUTION="1080p"
     LIBRARY=""
     while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run | --estimate-lossless | --) ;;
+            --*) [ $# -ge 2 ] || die "$1 needs a value" ;;
+        esac
         case "$1" in
             --mode) OPT_MODE="${2:-}"; shift 2 ;;
             --ratio) OPT_RATIO="${2:-}"; shift 2 ;;
@@ -1609,6 +1831,7 @@ parse_merge_options() {
             --audio) OPT_AUDIO="${2:-}"; shift 2 ;;
             --mono) OPT_MONO="${2:-}"; shift 2 ;;
             --target-mb) OPT_TARGET_MB="${2:-}"; shift 2 ;;
+            --resolution) OPT_RESOLUTION="${2:-}"; shift 2 ;;
             --per-folder) OPT_PER_FOLDER="${2:-}"; shift 2 ;;
             --subtitles) OPT_SUBTITLES="${2:-}"; shift 2 ;;
             --output-dir) OPT_OUTPUT_DIR="${2:-}"; shift 2 ;;
@@ -1632,13 +1855,14 @@ parse_merge_options() {
     case "$OPT_PRESET" in medium|slow) ;; *) die "--preset must be medium or slow" ;; esac
     case "$OPT_VFR_TYPE" in movie|screen) ;; *) die "--vfr-type must be movie or screen" ;; esac
     case "$OPT_MONO" in yes|no) ;; *) die "--mono must be yes or no" ;; esac
+    case "$OPT_RESOLUTION" in original|1080p) ;; *) die "--resolution must be original or 1080p" ;; esac
     case "$OPT_PER_FOLDER" in yes|no) ;; *) die "--per-folder must be yes or no" ;; esac
     case "$OPT_SUBTITLES" in none|embed|separate|both) ;; *) die "--subtitles must be none, embed, separate or both" ;; esac
     case "$OPT_GPU" in none|nvenc|qsv|vaapi) ;; *) die "--gpu must be none, nvenc, qsv or vaapi" ;; esac
     [ -n "$(audio_choice "$OPT_AUDIO")" ] || die "--audio must be one of aac-up-to-320, aac-up-to-160, aac-128, aac-96, aac-64, opus-128, opus-96, opus-64, opus-40, opus-32, opus-24, none"
     [ "$OPT_AUDIO" != "untouched" ] || die "untouched audio is not possible in a merge: the parts have FLAC audio, the join encodes it once"
     if [ "$OPT_MODE" = "target-size" ]; then
-        [[ "$OPT_TARGET_MB" =~ ^[0-9]+$ ]] && [ "$OPT_TARGET_MB" -ge 1 ] || die "--target-mb must be a whole number of MB, at least 1"
+        check_target_mb
     fi
     if [ "$OPT_MODE" = "lossless" ]; then
         [ "$OPT_CODEC" = "hevc" ] || die "lossless is only offered for HEVC"
@@ -1715,7 +1939,8 @@ merge_set_audio() {
 }
 
 # The plan of output file $1 (G_* arrays): format, parts with times, bitrate. Sets the P_* values of this file:
-#   P_W, P_H = the most common size (a video with another size is scaled to fit, with black bars); P_FPS = the most common
+#   P_SOURCE_W, P_SOURCE_H = the most common size; P_W, P_H = the size of the output: the same, or 1080p of it (--resolution).
+#   A video with another size is scaled to fit, with black bars; P_FPS = the most common
 #   frame rate, P_MIXED_FPS = yes if the videos have different ones; P_SR = the audio sample rate if all videos with audio
 #   have the same, else 48000; P_PARTS = video indexes; P_DUR_US[k], P_OFFSET_US[k] of part k; P_TOTAL_US
 #   Part duration = video duration / speed-up ratio, rounded down to microseconds (rounded down: a frame exactly at the end of
@@ -1735,8 +1960,14 @@ merge_plan() {
     done
     local size
     size="$(most_common "${sizes[@]}")"
-    P_W="${size%x*}"; P_H="${size#*x}"
+    P_SOURCE_W="${size%x*}"; P_SOURCE_H="${size#*x}"
+    P_W="$P_SOURCE_W"; P_H="$P_SOURCE_H"
+    if [ "$OPT_RESOLUTION" = "1080p" ] && [ "$OPT_MODE" != "lossless" ]; then
+        size="$(size_1080p "$P_W" "$P_H")"
+        if [ -n "$size" ]; then P_W="${size% *}"; P_H="${size#* }"; fi
+    fi
     P_FPS="$(most_common "${rates[@]}")"
+    P_MAX_FPS="$(printf '%s\n' "${rates[@]}" | awk -F/ '{ v = $1 / ($2 ? $2 : 1) } v > max { max = v; rate = $0 } END { print rate }')"
     rates_unique="$(printf '%s\n' "${rates[@]}" | sort -u | wc -l)"
     P_MIXED_FPS="no"
     [ "$rates_unique" -gt 1 ] && P_MIXED_FPS="yes"
@@ -1773,46 +2004,53 @@ merge_plan() {
     merge_set_gpu
 }
 
-# Why video i cannot be a GPU part of the current plan ("" if it can), as Get-MergeGpuProblem on Windows: the GPU path
-# decodes and scales nothing on the CPU, so a video that must be scaled, or a codec the GPU path does not decode, needs the CPU
-merge_gpu_problem() {
+# The pixel shapes (M_SAR) that are square: 1:1, and not stored in the video (0:1, N/A or "", which matches the two spaces at
+# the end), which players show as square
+MERGE_SQUARE_PIXELS=" 1:1 0:1 N/A  "
+
+# Why the CPU must decode video i of the current plan ("" if the GPU can do all of it): the full GPU transcode scales only a
+# video of the most common size to 1080p, it does not turn or pad the picture, and does not decode every codec. The GPU
+# encodes the video in both cases.
+#   shortcut: scaling with black bars could run on the GPU (scale_cuda + pad_cuda), worth it for libraries of mixed sizes
+merge_cpu_decode_reason() {
     local i="$1"
-    if [ "${M_W[i]}" != "$P_W" ] || [ "${M_H[i]}" != "$P_H" ]; then
+    if [ -n "${MERGE_CPU_DECODE[i]:-}" ]; then
+        echo "the full GPU transcode failed"
+    elif [ "${M_W[i]}x${M_H[i]}" != "${P_W}x${P_H}" ] && [ "${M_W[i]}x${M_H[i]}" != "${P_SOURCE_W}x${P_SOURCE_H}" ]; then
         echo "${M_W[i]}x${M_H[i]} is scaled to ${P_W}x${P_H}"
     elif [ "${M_ROT[i]}" = "yes" ]; then
-        echo "rotated video, turned upright on the CPU"
-    elif [[ " 1:1 0:1  " != *" ${M_SAR[i]} "* ]]; then
-        echo "non-square pixels (${M_SAR[i]}), made square on the CPU"
-    elif [[ "$GPU_DECODE_CODECS" != *" ${M_VCODEC[i]} "* ]]; then
-        echo "video is ${M_VCODEC[i]}, the GPU decodes only H.264, HEVC, MPEG-2, VP9 and AV1"
+        echo "rotated video, turned upright"
+    elif [[ "$MERGE_SQUARE_PIXELS" != *" ${M_SAR[i]} "* ]]; then
+        echo "non-square pixels (${M_SAR[i]}), made square"
+    elif [ "$(gpu_decodes "${M_VCODEC[i]}")" = "no" ]; then
+        echo "video is ${M_VCODEC[i]}"
     fi
 }
 
-# P_USE_GPU (yes|no) and P_CPU_REASON of the current plan: the GPU only for Reduce quality and Speed up, and only if every
-# video of the output file can use it (all parts of one file must come from the same encoder, see "Headers of the parts"),
-# and not after a GPU failure in this file (MERGE_GPU_FAILED)
+# P_USE_GPU (yes|no) and P_ENCODER_NOTE of the current plan: the GPU encodes Reduce quality and Speed up, every part of the
+# file (all parts of one file must come from the same encoder, see "Headers of the parts"), but not after a GPU failure in
+# this file (MERGE_GPU_FAILED). P_ENCODER_NOTE = why the CPU encodes, or which videos the CPU decodes for the GPU.
 merge_set_gpu() {
-    local k problem problems=()
+    local k reason reasons=()
     P_USE_GPU="no"
-    P_CPU_REASON=""
+    P_ENCODER_NOTE=""
     [ "$OPT_GPU" != "none" ] || return
     case "$OPT_MODE" in
-        lossless) P_CPU_REASON="Lossless runs on the CPU only (libx265, every frame bit-identical)."; return ;;
-        target-size) P_CPU_REASON="2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly)."; return ;;
+        lossless) P_ENCODER_NOTE="Lossless runs on the CPU only (libx265, every frame bit-identical)."; return ;;
+        target-size) P_ENCODER_NOTE="2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly)."; return ;;
     esac
     if [ "${MERGE_GPU_FAILED[$P_GROUP]:-no}" = "yes" ]; then
-        P_CPU_REASON="The GPU encode failed, so every part of this file is made on the CPU."
-        return
-    fi
-    for k in "${!P_PARTS[@]}"; do
-        problem="$(merge_gpu_problem "${P_PARTS[k]}")"
-        [ -z "$problem" ] || problems+=("$(merge_part_title "$k"): $problem")
-    done
-    if [ ${#problems[@]} -gt 0 ]; then
-        P_CPU_REASON="Encoded on the CPU, because all parts of one file must come from the same encoder and these videos need the CPU: $(IFS=';'; echo "${problems[*]}" | sed 's/;/; /g')"
+        P_ENCODER_NOTE="The GPU encode failed, so every part of this file is made on the CPU."
         return
     fi
     P_USE_GPU="yes"
+    for k in "${!P_PARTS[@]}"; do
+        reason="$(merge_cpu_decode_reason "${P_PARTS[k]}")"
+        [ -z "$reason" ] || reasons+=("$(merge_part_title "$k"): $reason")
+    done
+    if [ ${#reasons[@]} -gt 0 ]; then
+        P_ENCODER_NOTE="Decoded and scaled on the CPU, encoded on the GPU: $(IFS=';'; echo "${reasons[*]}" | sed 's/;/; /g')"
+    fi
 }
 
 # Chapter title of part k: the path in the library without extension, folders shown as " / " (e.g. "2. Basics / 10. Tenth")
@@ -1830,8 +2068,8 @@ merge_part_title() {
 #   P_TAG_BT709: the file has a tone mapped HDR video (tagged BT.709); the other parts get the same tags with setparams (only
 #   the tags change, not the pixels), so all parts have the same headers. SDR video without tags is shown as BT.709 anyway.
 #   Audio: 16-bit FLAC, sample rate of the output, stereo, padded with silence (apad) up to the part duration; a video without
-#   audio gets silence (anullsrc), so the following videos stay in sync. -frame_size 4096: the same FLAC block size in every
-#   part (the join decodes all parts with the FLAC header of the first part; without it, "blocksize 1237 > 1098" errors).
+#   audio gets silence (anullsrc), so the following videos stay in sync. first_pts=0: audio that starts later than its video
+#   gets silence in front; the join ignores a late start time. -frame_size 4096: the same FLAC block size in every part (the join decodes all parts with the FLAC header of the first part; without it, "blocksize 1237 > 1098" errors).
 #   -t <part duration>: every part is exactly as long as its video.
 merge_part_commands() {
     local k="$1" i duration partName tempPath statsName
@@ -1840,10 +2078,10 @@ merge_part_commands() {
     partName="$(printf 'part_%04d' $((k + 1)))"
     tempPath="$partName.tmp.mp4"
     statsName="$partName.log"
-    local audioInput=() audioArgs=(-an) filters=() filterArgs=() fpsArgs=() tagArgs=() encoderArgs=() mapArgs=(-map "0:${M_VIDX[i]}")
+    local audioInput=() audioArgs=(-an) filters=() filterArgs=() fpsArgs=() tagArgs=() encoderArgs=() mapArgs=(-map "0:${M_VIDX[i]}") rate="${M_FPS[i]}"
     if [ "$MERGE_WITH_AUDIO" = "yes" ]; then
         if [ "${M_AUDIO[i]}" = "yes" ]; then
-            local audioFilter="aresample=$P_SR,apad"
+            local audioFilter="aresample=$P_SR:first_pts=0,apad"
             if [ "$OPT_MODE" = "speedup" ]; then
                 audioFilter="$(atempo_filter "$OPT_RATIO"),$audioFilter"
             fi
@@ -1860,7 +2098,22 @@ merge_part_commands() {
     local start=(ffmpeg -hide_banner -nostdin -nostats -progress pipe:1 -y)
     fpsArgs=("${FPS_ARGS[@]}")
     if [ ${#fpsArgs[@]} -eq 0 ] && [ "$P_MIXED_FPS" = "yes" ]; then
-        fpsArgs=(-r "$P_FPS")
+        rate="$P_FPS"
+        # SVT-AV1 stops above 240 fps, and -fpsmax (set_svt_limits) cannot be used together with -r
+        if [ "$OPT_CODEC" = "av1" ] && [ "${rate%/*}" -gt $((240 * ${rate#*/})) ]; then
+            rate="240/1"
+        fi
+        fpsArgs=(-r "$rate")
+    fi
+    if [ "$OPT_CODEC" = "av1" ] && [ "$OPT_MODE" != "lossless" ]; then
+        local limitFor="crf"
+        [ "$OPT_MODE" = "target-size" ] && limitFor="2pass"
+        set_svt_limits "$rate" "$P_W" "$P_H" "$limitFor"
+    fi
+    # The join needs the same time base in every part, but ffmpeg picks it from the frame rate (30 fps: 15360, 25 fps: 12800), and
+    # a part with another one plays at the wrong speed. 120000 is exact for 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps
+    if [ "$P_MIXED_FPS" = "yes" ] && [[ " ${fpsArgs[*]} " != *" -r "* ]]; then
+        endArgs=(-video_track_timescale 120000 "${endArgs[@]}")
     fi
     PART_CMD=(); PART_PASS1=(); PART_PASS2=()
 
@@ -1869,15 +2122,23 @@ merge_part_commands() {
         PART_CMD=("${start[@]}" -i "${M_PATH[i]}" "${audioInput[@]}" "${mapArgs[@]}" "${filterArgs[@]}" -vcodec libx265 -x265-params lossless=1 \
             -preset "$OPT_PRESET" "${fpsArgs[@]}" "${audioArgs[@]}" "${endArgs[@]}")
     else
-        # square pixels: SAR 1:1, 0:1 (unknown) or not set ("" matches the two spaces at the end of the list)
-        local squarePixels="no"
-        [[ " 1:1 0:1  " == *" ${M_SAR[i]} "* ]] && squarePixels="yes"
+        local squarePixels="no" storeSquarePixels="no"
+        [[ "$MERGE_SQUARE_PIXELS" == *" ${M_SAR[i]} "* ]] && squarePixels="yes"
         if [ "${M_W[i]}" != "$P_W" ] || [ "${M_H[i]}" != "$P_H" ] || [ "${M_ROT[i]}" = "yes" ] || [ "$squarePixels" = "no" ]; then
             if [ "$squarePixels" = "no" ]; then
                 # Non-square pixels: first make them square (shown width = width x pixel aspect)
                 filters+=("scale=trunc(iw*sar/2)*2:ih,setsar=1")
             fi
-            filters+=("scale=$P_W:$P_H:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=$P_W:$P_H:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            if [ "$squarePixels" = "yes" ] && [ "${P_W}x${P_H}" != "${P_SOURCE_W}x${P_SOURCE_H}" ] && [ "${M_W[i]}x${M_H[i]}" = "${P_SOURCE_W}x${P_SOURCE_H}" ]; then
+                # The most common size made smaller to 1080p: the same shape, no black bars
+                filters+=("scale=$P_W:$P_H,setsar=1")
+            else
+                filters+=("scale=$P_W:$P_H:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=$P_W:$P_H:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            fi
+        elif [ "${M_SAR[i]}" != "1:1" ]; then
+            # Pixel shape not stored in the video: written, so all parts have the same video headers
+            storeSquarePixels="yes"
+            filters+=("setsar=1")
         fi
         [ "$OPT_MODE" = "speedup" ] && filters+=("setpts=PTS/$OPT_RATIO")
         [ "${M_HDR[i]}" = "yes" ] && filters+=("$TONEMAP_FILTER" "$REMOVE_HDR_METADATA_FILTER")
@@ -1889,7 +2150,7 @@ merge_part_commands() {
         if [ "$OPT_MODE" = "target-size" ]; then
             local pass1=() pass2=()
             if [ "$OPT_CODEC" = "av1" ]; then
-                encoderArgs=(-c:v libsvtav1 -b:v "${P_VIDEO_KBPS}k" -preset "$(svt_preset)" -pix_fmt yuv420p -svtav1-params tune=0:keyint=5s)
+                encoderArgs=(-c:v libsvtav1 -b:v "${P_VIDEO_KBPS}k" -preset "$SVT_PRESET" -pix_fmt yuv420p -svtav1-params "$SVT_PARAMS" "${SVT_FPS_ARGS[@]}")
                 pass1=(-pass 1 -passlogfile "$partName")
                 pass2=(-pass 2 -passlogfile "$partName")
             else
@@ -1902,19 +2163,33 @@ merge_part_commands() {
             PART_PASS2=("${start[@]}" -i "${M_PATH[i]}" "${audioInput[@]}" "${mapArgs[@]}" "${filterArgs[@]}" "${encoderArgs[@]}" "${fpsArgs[@]}" \
                 "${pass2[@]}" "${audioArgs[@]}" "${endArgs[@]}")
         elif [ "$P_USE_GPU" = "yes" ]; then
-            # GPU part: no scaling (merge_set_gpu), HDR tone mapped as on the CPU, then the same tags as the other parts
-            local hdrMode="sdr" speedFilter="" gpuFilter
+            # GPU part: HDR tone mapped, then the same tags as the other parts. PART_GPU_DECODES=no: the filters of the CPU path
+            local hdrMode="sdr" speedFilter="" gpuFilter gpuSize=""
+            PART_GPU_DECODES="yes"
+            [ -z "$(merge_cpu_decode_reason "$i")" ] || PART_GPU_DECODES="no"
             [ "${M_HDR[i]}" = "yes" ] && hdrMode="tonemap"
             [ "$OPT_MODE" = "speedup" ] && speedFilter="setpts=PTS/$OPT_RATIO"
-            gpuFilter="$(gpu_video_filter "$speedFilter" "$hdrMode" "$FPS_FILTER")"
-            [ "$P_TAG_BT709" = "yes" ] && gpuFilter+=",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-            set_gpu_input_args "${M_PATH[i]}"
+            if [ "$PART_GPU_DECODES" = "yes" ]; then
+                [ "${M_W[i]}x${M_H[i]}" = "${P_W}x${P_H}" ] || gpuSize="$P_W:$P_H"
+                gpuFilter="$(gpu_video_filter "$speedFilter" "$hdrMode" "$FPS_FILTER" "$gpuSize")"
+                # The CPU path sets square pixels too when it scales: all parts need the same headers
+                if [ -n "$gpuSize" ] || [ "$storeSquarePixels" = "yes" ]; then gpuFilter+=",setsar=1"; fi
+                [ "$P_TAG_BT709" = "yes" ] && gpuFilter+=",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+            else
+                gpuFilter="$(gpu_upload_filter "$(IFS=,; echo "${filters[*]}")" "$hdrMode")"
+            fi
+            set_gpu_input_args "${M_PATH[i]}" "$PART_GPU_DECODES"
             set_gpu_encoder_args "$hdrMode" "$(fps_is_vfr)"
+            # NVENC writes the bit rate limits of the level into the headers, and picks the level from the frame rate: with
+            # different frame rates (FPS 60 or VFR) every part gets the level of the fastest video
+            if [ "$OPT_GPU" = "nvenc" ] && [ "$OPT_CODEC" = "hevc" ] && [ "$P_MIXED_FPS" = "yes" ]; then
+                GPU_ENCODER_ARGS+=(-level:v "$(hevc_level "$P_W" "$P_H" "$P_MAX_FPS")")
+            fi
             PART_CMD=("${start[@]}" "${GPU_INPUT_ARGS[@]}" "${audioInput[@]}" "${mapArgs[@]}" -filter:v "$gpuFilter" "${GPU_ENCODER_ARGS[@]}" \
                 "${fpsArgs[@]}" "${audioArgs[@]}" "${endArgs[@]}")
         else
             if [ "$OPT_CODEC" = "av1" ]; then
-                encoderArgs=(-c:v libsvtav1 -crf "$CRF" -preset "$(svt_preset)" -pix_fmt yuv420p -svtav1-params tune=0:keyint=5s)
+                encoderArgs=(-c:v libsvtav1 -crf "$CRF" -preset "$SVT_PRESET" -pix_fmt yuv420p -svtav1-params "$SVT_PARAMS")
             else
                 encoderArgs=(-vcodec libx265 -crf "$CRF" -preset "$OPT_PRESET" -pix_fmt yuv420p)
             fi
@@ -1928,7 +2203,7 @@ merge_part_commands() {
 # The encoder of the current plan, for the messages
 merge_encoder_text() {
     if [ "$P_USE_GPU" = "yes" ]; then
-        echo "GPU ($(gpu_encoder_name), full $(gpu_kind_text "$OPT_GPU") transcode)"
+        echo "GPU ($(gpu_kind_text "$OPT_GPU"), $(gpu_encoder_name))"
     else
         echo "CPU ($(cpu_encoder_name))"
     fi
@@ -1969,9 +2244,15 @@ merge_remove_parts() {
 # The headers of the video of an MP4 file as hex text (ffprobe shows the hvcC / av1C box as "extradata", a hex dump).
 # HEVC: only the parameter sets VPS, SPS, PPS (NAL types 32, 33, 34) are compared: hvcC = 22 bytes of general values, byte 22 =
 # number of arrays; each array: NAL type (low 6 bits), number of NAL units (2 bytes), each unit: length (2 bytes) and its bytes.
-# Other NAL units in hvcC (SEI, e.g. the x265 version text) do not change how the video decodes. AV1: the whole av1C box.
+# Other NAL units in hvcC (SEI, e.g. the x265 version text) do not change how the video decodes.
+# AV1: the fields of the sequence header without the level, which may differ (it depends on the frame rate of the part): every
+# keyframe has its own sequence header (AV1 spec 7.5), so a decoder reads the level of each part.
 merge_parameter_sets() {
-    ffprobe -v error -select_streams v:0 -show_entries stream=extradata -show_data -of default -i "$1" | LC_ALL=C awk -v codec="$OPT_CODEC" '
+    if [ "$OPT_CODEC" = "av1" ]; then
+        merge_header_fields "$1" | awk '!/^(obu_size|trailing_[a-z_]*)=/'
+        return
+    fi
+    ffprobe -v error -select_streams v:0 -show_entries stream=extradata -show_data -of default -i "$1" | LC_ALL=C awk '
         function byte(n) { return hexValue[substr(hex, n * 2 + 1, 1)] * 16 + hexValue[substr(hex, n * 2 + 2, 1)] }
         BEGIN { for (n = 0; n < 16; n++) hexValue[substr("0123456789abcdef", n + 1, 1)] = n }
         /^[0-9a-f]{8}: / || /^[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]: / {
@@ -1982,7 +2263,6 @@ merge_parameter_sets() {
             hex = hex line
         }
         END {
-            if (codec == "av1") { print hex; exit }
             if (length(hex) < 46) exit
             position = 23; text = ""
             arrays = byte(22)
@@ -2000,19 +2280,24 @@ merge_parameter_sets() {
         }'
 }
 
-# The colour fields of the headers of an MP4 file as "name=value" lines, read with the bitstream filter trace_headers
+# The fields of the headers of an MP4 file as "name=value" lines, read with the bitstream filter trace_headers
 # (ffmpeg-bitstream-filters documentation: prints every header field as "<bit position> <name> <bits> = <value>"; the headers
-# of the file come before the first "Packet:" line). HEVC: VUI of the SPS (H.265 E.2.1); AV1: color_config of the sequence
-# header (AV1 spec 5.5.2). A field the headers do not have is not printed.
-merge_colour_fields() {
-    local names=" video_format video_full_range_flag colour_primaries transfer_characteristics matrix_coefficients "
-    [ "$OPT_CODEC" = "av1" ] && names=" color_primaries transfer_characteristics matrix_coefficients color_range "
-    ffmpeg -hide_banner -nostdin -v info -i "$1" -map 0:v:0 -c copy -bsf:v trace_headers -frames:v 1 -f null - 2>&1 | awk -v names="$names" '
+# of the file come before the first "Packet:" line). Every name once, its first value; names with an index are left out, e.g.
+# "seq_level_idx[0]" (the AV1 level). HEVC has the chroma position twice (top and bottom field, the same here), hevc_metadata
+# sets both with one option, so it is one field here too.
+merge_header_fields() {
+    ffmpeg -hide_banner -nostdin -v info -i "$1" -map 0:v:0 -c copy -bsf:v trace_headers -frames:v 1 -f null - 2>&1 | awk '
         /^\[trace_headers @ [^]]+\] Packet:/ { exit }
         /^\[trace_headers @ [^]]+\] +[0-9]+ +[A-Za-z_0-9]+ +[01]+ = [0-9]+$/ {
             name = $(NF - 3); value = $NF
-            if (index(names, " " name " ") > 0 && !(name in seen)) { seen[name] = 1; print name "=" value }
+            sub(/_top_field$/, "", name)
+            if (!(name in seen)) { seen[name] = 1; print name "=" value }
         }'
+}
+
+# The value of field $1 in the "name=value" lines of merge_header_fields ($2); empty if the headers do not have it
+merge_field_value() {
+    awk -F= -v n="$1" '$1 == n { print $2 }' <<<"$2"
 }
 
 # Writes part file $1 again with other colour fields (stream copy with the bitstream filter $2, hevc_metadata or av1_metadata:
@@ -2033,27 +2318,44 @@ merge_set_part_colour_fields() {
 
 # Makes the colour fields of the parts (part files given as arguments; the first is part 1) equal to those of part 1 without
 # encoding again. Why: the encoders copy the colour tags of the source into the headers; a source with tags gives a part with
-# a colour description, a source without tags a part without one (found on a real library on Windows). The colour fields do
-# not change how a picture decodes. A field part 1 does not have gets its default (HEVC E.3.1: video_format 5, full range 0,
-# colours 2 = unspecified; AV1: colours 2, color_range 0), which means the same; then part 1 is written again with it too.
+# a colour description, a source without tags a part without one (found on a real library on Windows). The chroma position too:
+# FFmpeg 8.1 drops it when it scales a video, 9.1 keeps it. The colour fields do not change how a picture decodes. A field
+# part 1 does not have gets its default (HEVC E.3.1: video_format 5, full range 0, colours 2 = unspecified, chroma position 0;
+# AV1: colours 2, color_range 0, chroma position 0), which means the same; then part 1 is written again with it too.
+# HEVC also has the frame rate and the level (it depends on the frame rate) in the headers. FPS "VFR" keeps the frame rate of
+# every video, so they can differ: the frame rate of part 1 (players use the frame times of the MP4 file, not this value) and
+# the highest level of all parts are written.
 # Prints the part files that still differ afterwards.
 merge_repair_colour_fields() {
-    local first="$1" defaults name value settings=() firstFields bitstreamFilter firstHeaders part rewriteAll="no"
+    local first="$1" defaults name value settings=() firstFields bitstreamFilter firstHeaders part rewriteAll="no" found
+    local rate partFields otherRate="no"
     shift
     if [ "$OPT_CODEC" = "av1" ]; then
-        defaults="color_primaries=2 transfer_characteristics=2 matrix_coefficients=2 color_range=0"
+        defaults="color_primaries=2 transfer_characteristics=2 matrix_coefficients=2 color_range=0 chroma_sample_position=0"
     else
-        defaults="video_format=5 video_full_range_flag=0 colour_primaries=2 transfer_characteristics=2 matrix_coefficients=2"
+        defaults="video_format=5 video_full_range_flag=0 colour_primaries=2 transfer_characteristics=2 matrix_coefficients=2 chroma_sample_loc_type=0"
     fi
-    firstFields="$(merge_colour_fields "$first")"
+    firstFields="$(merge_header_fields "$first")"
     for name in $defaults; do
         value="${name#*=}"
         name="${name%%=*}"
-        local found
-        found="$(awk -F= -v n="$name" '$1 == n { print $2 }' <<<"$firstFields")"
+        found="$(merge_field_value "$name" "$firstFields")"
         if [ -n "$found" ]; then value="$found"; else rewriteAll="yes"; fi
         settings+=("$name=$value")
     done
+    if [ "$OPT_CODEC" = "hevc" ]; then
+        rate="$(merge_field_value vui_time_scale "$firstFields")/$(merge_field_value vui_num_units_in_tick "$firstFields")"
+        value="$(merge_field_value general_level_idc "$firstFields")"
+        for part in "$@"; do
+            partFields="$(merge_header_fields "$part")"
+            found="$(merge_field_value general_level_idc "$partFields")"
+            if [ "${found:-0}" -gt "${value:-0}" ]; then value="$found"; rewriteAll="yes"; fi
+            [ "$(merge_field_value vui_time_scale "$partFields")/$(merge_field_value vui_num_units_in_tick "$partFields")" = "$rate" ] || otherRate="yes"
+        done
+        # tick_rate also writes the frame rate into the VPS, where libx265 has none, so part 1 needs it too
+        if [ "$otherRate" = "yes" ] && [ "$rate" != "/" ]; then settings+=("tick_rate=$rate"); rewriteAll="yes"; fi
+        [ -n "$value" ] && settings+=("level=$value")
+    fi
     bitstreamFilter="$( [ "$OPT_CODEC" = "av1" ] && echo av1_metadata || echo hevc_metadata )=$(IFS=:; echo "${settings[*]}")"
     if [ "$rewriteAll" = "yes" ]; then
         if ! merge_set_part_colour_fields "$first" "$bitstreamFilter" ""; then
@@ -2254,7 +2556,8 @@ merge_group() {
     echo "note=$fileText$P_NAME.mp4: $(video_count_text "$partCount"), encoder $encoderText"
     CANCEL_NOTE="Cancelled. The finished parts are kept in $P_FOLDER (run the same merge again to continue)."
     local madeNow=()
-    for k in "${!P_PARTS[@]}"; do
+    # A part is made again (k back by one) after its full GPU transcode failed
+    for ((k = 0; k < partCount; k++)); do
         merge_part_commands "$k"
         partName="$(printf 'part_%04d' $((k + 1)))"
         stepText="${fileText}Part $((k + 1)) of $partCount: $(merge_part_title "$k")"
@@ -2286,12 +2589,13 @@ merge_group() {
         fi
         [ "$OPT_DRY_RUN" = "yes" ] && continue
         if [ "$P_USE_GPU" = "yes" ]; then
-            local gpuError="" frames before=0 after=0 j
-            if [ "$exitCode" -ne 0 ]; then
-                gpuError="GPU encode failed (ffmpeg exit code $exitCode)"
-            else
-                frames="$(video_frame_count "$P_FOLDER/$partName.tmp.mp4")"
-                [[ "$frames" =~ ^[0-9]+$ ]] && [ "$frames" -gt 0 ] || gpuError="GPU encode wrote no video frames"
+            local gpuError before=0 after=0 j
+            gpuError="$(gpu_encode_problem "$exitCode" "$P_FOLDER/$partName.tmp.mp4")"
+            if [ -n "$gpuError" ] && [ "$PART_GPU_DECODES" = "yes" ]; then
+                echo "note=$gpuError at part $((k + 1)), trying again: the CPU decodes, the GPU encodes."
+                MERGE_CPU_DECODE[P_PARTS[k]]="yes"
+                k=$((k - 1))
+                continue
             fi
             if [ -n "$gpuError" ]; then
                 echo "note=$gpuError at part $((k + 1)), switching to full software transcode ($(cpu_encoder_name)) for all parts of this file (all parts of one file must come from the same encoder)."
@@ -2339,12 +2643,12 @@ merge_group() {
         done
         if [ ${#different[@]} -gt 0 ]; then
             local count=${#different[@]}
-            echo "note=Headers: $(video_count_text "$count") with other headers than part 1, writing the colour fields of part 1 into them (no new encode)..."
+            echo "note=Headers: $(video_count_text "$count") with other headers than part 1, writing the colour and frame rate fields of part 1 into them (no new encode)..."
             mapfile -t different < <(merge_repair_colour_fields "${parts[@]}")
             if [ ${#different[@]} -eq 0 ]; then
-                echo "note=Headers: all $count made equal to part 1 (only the colour fields differed)."
+                echo "note=Headers: all $count made equal to part 1 (only colour, frame rate or level fields differed)."
             else
-                echo "note=Headers: $((count - ${#different[@]})) of $count made equal to part 1; the other ${#different[@]} differ in more than the colour fields."
+                echo "note=Headers: $((count - ${#different[@]})) of $count made equal to part 1; the other ${#different[@]} differ in other fields too."
             fi
         fi
         if [ ${#different[@]} -gt 0 ] && [ "$headersRedone" = "no" ] && [ ${#madeNow[@]} -gt 0 ]; then
@@ -2533,7 +2837,7 @@ merge_estimate_lossless() {
 }
 
 merge_library() {
-    MERGE_GPU_FAILED=()
+    MERGE_GPU_FAILED=(); MERGE_CPU_DECODE=()
     parse_merge_options "$@"
     merge_read_library
     set_fps
@@ -2560,13 +2864,14 @@ merge_library() {
         echo "note=Output: $P_NAME.mp4 in $OPT_OUTPUT_DIR ($(video_count_text ${#P_PARTS[@]}), $(format_hms "$(format_us "$P_TOTAL_US")"), ${P_W}x${P_H})"
         local other=0
         for i in "${P_PARTS[@]}"; do
-            { [ "${M_W[i]}" != "$P_W" ] || [ "${M_H[i]}" != "$P_H" ]; } && other=$((other + 1))
+            [[ " ${P_SOURCE_W}x${P_SOURCE_H} ${P_W}x${P_H} " == *" ${M_W[i]}x${M_H[i]} "* ]] || other=$((other + 1))
         done
+        [ "${P_W}x${P_H}" != "${P_SOURCE_W}x${P_SOURCE_H}" ] && echo "note=  Resolution: ${P_SOURCE_W}x${P_SOURCE_H} to ${P_W}x${P_H}."
         [ "$other" -gt 0 ] && echo "note=  Other size, scaled to fit ${P_W}x${P_H} with black bars: $other of $(video_count_text ${#P_PARTS[@]})."
         [ "$P_MIXED_FPS" = "yes" ] && [ ${#FPS_ARGS[@]} -eq 0 ] && echo "note=  The videos have different frame rates: FPS 'Original' uses the most common one, $P_FPS."
         [ "$OPT_MODE" = "target-size" ] && echo "note=  Video bitrate ${P_VIDEO_KBPS}k for $OPT_TARGET_MB MB."
         echo "note=  Encoder: $(merge_encoder_text)."
-        [ -n "$P_CPU_REASON" ] && echo "note=  $P_CPU_REASON"
+        [ -n "$P_ENCODER_NOTE" ] && echo "note=  $P_ENCODER_NOTE"
         for k in "${!P_PARTS[@]}"; do
             merge_part_commands "$k"
             merge_part_done "$k" && continue
@@ -2603,6 +2908,54 @@ merge_library() {
     echo "exit_code=0"
 }
 
+# ===== FFmpeg 8.1 for older NVIDIA drivers =====
+
+# ffmpeg-use 8.1: downloads the static FFmpeg 8.1 build of BtbN into $FFMPEG_81_DIR (checksum checked); from then on it is used.
+# ffmpeg-use 9.1: deletes that folder, so the FFmpeg of install.sh (or of PATH) is used again.
+# shortcut: BtbN's "latest" release, when it no longer has 8.1 use one of its month-end builds (kept for two years)
+use_ffmpeg() {
+    local url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest" arch archive line tool
+    [ -z "${HEVC_FFMPEG_DIR:-}" ] || die "HEVC_FFMPEG_DIR is set, so it decides which FFmpeg is used; unset it first"
+    case "${1:-}" in
+        9.1)
+            rm -rf -- "$FFMPEG_81_DIR"
+            echo "note=FFmpeg 8.1 was deleted, FFmpeg 9.1 is used again."
+            return ;;
+        8.1) ;;
+        *) die "usage: hevc-core.sh ffmpeg-use 8.1|9.1" ;;
+    esac
+    if [ -n "$FFMPEG_USE" ]; then
+        echo "note=FFmpeg 8.1 is used already."
+        return
+    fi
+    case "$(uname -m)" in
+        x86_64 | amd64) arch="linux64" ;;
+        aarch64 | arm64) arch="linuxarm64" ;;
+        *) die "there is no FFmpeg 8.1 build for the CPU type $(uname -m)" ;;
+    esac
+    for tool in curl tar xz sha256sum; do
+        command -v "$tool" >/dev/null 2>&1 || die "'$tool' is needed to download FFmpeg 8.1; install it with your package manager"
+    done
+    archive="ffmpeg-n8.1-latest-$arch-gpl-8.1.tar.xz"
+    mkdir -p "$DATA_DIR"
+    # Global (not local): the EXIT trap runs after this function has returned
+    work="$(mktemp -d "$DATA_DIR/download.XXXXXX")" || die "cannot write in $DATA_DIR"
+    trap 'rm -rf -- "$work"' EXIT
+    echo "note=Downloading FFmpeg 8.1 (about 60 MB)..."
+    curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1000 --speed-time 60 \
+        -o "$work/$archive" "$url/$archive" -o "$work/checksums.sha256" "$url/checksums.sha256" \
+        || die "FFmpeg 8.1 could not be downloaded; nothing was changed"
+    line="$(awk -v name="$archive" '$2 == name' "$work/checksums.sha256")"
+    { [ -n "$line" ] && (cd "$work" && sha256sum -c --quiet - <<<"$line" >&2); } \
+        || die "the FFmpeg 8.1 download is damaged (checksum does not match); nothing was changed"
+    mkdir "$work/ffmpeg"
+    tar -xJf "$work/$archive" -C "$work/ffmpeg" --strip-components=1 && "$work/ffmpeg/bin/ffmpeg" -version >/dev/null 2>&1 \
+        || die "the downloaded FFmpeg 8.1 does not run on this computer; nothing was changed"
+    rm -rf -- "$FFMPEG_81_DIR"
+    mv -- "$work/ffmpeg" "$FFMPEG_81_DIR" || die "FFmpeg 8.1 could not be moved to $FFMPEG_81_DIR"
+    echo "note=FFmpeg 8.1 is installed in $FFMPEG_81_DIR and used from now on."
+}
+
 # ===== main =====
 
 main() {
@@ -2632,9 +2985,10 @@ main() {
             merge_scan "$@" ;;
         merge) merge_library "$@" ;;
         gpu-detect) gpu_detect ;;
+        ffmpeg-use) use_ffmpeg "$@" ;;
         # The help is the comment block at the top of this file (up to "set -u")
         help | --help | -h) sed -n '2,/^set -u/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
-        *) die "usage: hevc-core.sh version | probe <video> | check-audio <video>... | estimate-lossless [options] <video> | encode [options] [--dry-run] <video> | merge-scan <folder> | merge [options] [--dry-run] <folder>" ;;
+        *) die "usage: hevc-core.sh version | probe <video> | check-audio <video>... | estimate-lossless [options] <video> | encode [options] [--dry-run] <video> | merge-scan <folder> | merge [options] [--dry-run] <folder> | gpu-detect | ffmpeg-use 8.1|9.1" ;;
     esac
 }
 

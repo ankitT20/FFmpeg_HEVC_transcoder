@@ -52,6 +52,7 @@ jobs:
           mkdir -p "dist/$name"
           install -m 755 "linux/tui/target/${{ matrix.arch }}-unknown-linux-musl/release/hevc-transcoder" "dist/$name/"
           install -m 755 linux/core/hevc-core.sh "dist/$name/"
+          install -m 644 linux/tui/LICENSE-btop.txt "dist/$name/"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

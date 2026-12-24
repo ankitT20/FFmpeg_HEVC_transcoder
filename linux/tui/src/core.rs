@@ -26,10 +26,12 @@ pub enum JobKind {
     Encode,
     // the left/right check (check-audio), runs beside the other jobs
     AudioCheck,
-    // merge-scan of the library chosen in the Merge library tab, runs beside the other jobs
+    // merge-scan of the library chosen in the Merge Library tab, runs beside the other jobs
     Scan,
-    // gpu-detect, once at the start, runs beside the other jobs
+    // gpu-detect, at the start and after a change of the FFmpeg version, runs beside the other jobs
     GpuDetect,
+    // ffmpeg-use (Settings), runs beside the other jobs
+    FfmpegSwitch,
 }
 
 pub struct Job {
@@ -218,7 +220,13 @@ pub fn follow(kind: JobKind, pid: u32, folder: PathBuf) -> Job {
         let mut caught_up = false;
         loop {
             // checked before reading, so everything written before the end is read in this round
-            let running = job_running(&folder, pid);
+            let mut running = job_running(&folder, pid);
+            if !running {
+                // Asked twice: for a moment after the start, /proc/<pid>/cmdline is still empty, as if the backend had ended;
+                // at the real end, this leaves time for exit_code to be written
+                thread::sleep(Duration::from_millis(100));
+                running = job_running(&folder, pid);
+            }
             for line in stderr.new_lines(!running) {
                 if sender.send(CoreEvent::Log(line)).is_err() {
                     return;

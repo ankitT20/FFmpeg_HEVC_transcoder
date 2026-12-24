@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests of the Merge library backend (hevc-core.sh merge-scan / merge) with a small library made by ffmpeg, the same edge cases
+# Tests of the Merge Library backend (hevc-core.sh merge-scan / merge) with a small library made by ffmpeg, the same edge cases
 # as the Windows test library (migrate.md, section 7): human order, hidden files, mixed sizes / frame rates / sample rates,
 # rotation, non-square pixels, no audio, HDR, subtitles (WebVTT with BOM, STYLE, NOTE, inline times; SRT in windows-1252;
 # ASS; an SRT track inside an MKV; several languages), resume after a cancel, header repair, AV1.
@@ -218,30 +218,50 @@ resume_tests() {
 
 # Sources with and without colour tags: the parts get other colour fields in their headers, which the merge repairs
 header_tests() {
-    local codec result out
-    mkdir -p "$WORK/Tags"
+    local codec result out library
+    mkdir -p "$WORK/Tags" "$WORK/Tagged first"
     src -f lavfi -i testsrc2=s=320x240:r=30:d=1 -c:v libx264 "$WORK/Tags/1. untagged.mp4"
     src -f lavfi -i testsrc2=s=320x240:r=30:d=1 -c:v libx264 -color_primaries bt709 -color_trc bt709 -colorspace bt709 "$WORK/Tags/2. tagged.mp4"
-    for codec in hevc av1; do
-        result="$("$CORE" merge --codec "$codec" "$WORK/Tags" 2>/dev/null)"
+    cp "$WORK/Tags/2. tagged.mp4" "$WORK/Tagged first/1. tagged.mp4"
+    cp "$WORK/Tags/1. untagged.mp4" "$WORK/Tagged first/2. untagged.mp4"
+    for library in "Tags" "Tagged first"; do for codec in hevc av1; do
+        result="$("$CORE" merge --codec "$codec" "$WORK/$library" 2>/dev/null)"
         out="$(value_of merge_output <<<"$result")"
-        check "headers $codec: result" "$(value_of result <<<"$result")" "done"
-        grep -q '^note=Headers: all 1 made equal to part 1' <<<"$result" && pass "headers $codec: colour fields repaired" || { fail "headers $codec: colour fields repaired"; grep '^note=Headers' <<<"$result"; }
-        check "headers $codec: codec" "$(probe v:0 codec_name "$out")" "$codec"
-        check "headers $codec: decodes without errors" "$(ffmpeg -v error -nostdin -i "$out" -f null - 2>&1 | head -n 3)" ""
+        check "headers $codec, $library: result" "$(value_of result <<<"$result")" "done"
+        grep -q '^note=Headers: all 1 made equal to part 1' <<<"$result" && pass "headers $codec, $library: colour fields repaired" || { fail "headers $codec, $library: colour fields repaired"; grep '^note=Headers' <<<"$result"; }
+        check "headers $codec, $library: codec" "$(probe v:0 codec_name "$out")" "$codec"
+        check "headers $codec, $library: decodes without errors" "$(ffmpeg -v error -nostdin -i "$out" -f null - 2>&1 | head -n 3)" ""
+        rm -f -- "$out"
+    done; done
+
+    # One video with square pixels in its headers, one that does not say it, in both orders
+    mkdir -p "$WORK/Shape" "$WORK/Shape 2"
+    cp "$WORK/Tags/1. untagged.mp4" "$WORK/Shape/1. square.mp4"
+    src -f lavfi -i testsrc2=s=320x240:r=30:d=1 -vf setsar=0 -c:v libx264 "$WORK/Shape/2. not stored.mp4"
+    cp "$WORK/Shape/2. not stored.mp4" "$WORK/Shape 2/1. not stored.mp4"
+    cp "$WORK/Shape/1. square.mp4" "$WORK/Shape 2/2. square.mp4"
+    for library in "Shape" "Shape 2"; do
+        result="$("$CORE" merge "$WORK/$library" 2>/dev/null)"
+        out="$(value_of merge_output <<<"$result")"
+        check "headers, pixel shape not stored in one video, $library" "$(value_of result <<<"$result"),$(probe v:0 sample_aspect_ratio "$out")" "done,1:1"
         rm -f -- "$out"
     done
+    result="$("$CORE" merge --gpu nvenc --dry-run "$WORK/Shape" 2>/dev/null)"
+    check "headers, pixel shape not stored: decoded on the GPU" \
+        "$(grep '^command=' <<<"$result" | grep -c -- '-hwaccel cuda'),$(grep '^command=' <<<"$result" | grep -c 'scale_cuda=format=nv12.*setsar=1 ')" "2,1"
 }
 
-# GPU: a file uses the GPU only if every video of it can; on a machine without NVENC the parts fall back to the CPU
+# GPU: every part is encoded on the GPU, videos to scale are decoded on the CPU; on a machine without NVENC all parts fall
+# back to the CPU
 gpu_merge_tests() {
     local dry result out
     dry="$("$CORE" merge --gpu nvenc --dry-run "$LIB" 2>/dev/null)"
-    grep -q "^note=  Encoded on the CPU, because all parts of one file must come from the same encoder and these videos need the CPU: 3. Different size / 1. Rotated: 360x640 is scaled to 1280x720; 3. Different size / 2. Small 4x3: 640x480 is scaled to 1280x720$" <<<"$dry" &&
-        pass "gpu merge: mixed library on the CPU, with the reason" || { fail "gpu merge: mixed library on the CPU, with the reason"; grep '^note=  ' <<<"$dry"; }
-    check "gpu merge: mixed library has no GPU command" "$(grep -c -- '-hwaccel' <<<"$dry")" "0"
+    grep -q "^note=  Decoded and scaled on the CPU, encoded on the GPU: 3. Different size / 1. Rotated: 360x640 is scaled to 1280x720; 3. Different size / 2. Small 4x3: 640x480 is scaled to 1280x720$" <<<"$dry" &&
+        pass "gpu merge: mixed library, videos decoded on the CPU" || { fail "gpu merge: mixed library, videos decoded on the CPU"; grep '^note=  ' <<<"$dry"; }
+    check "gpu merge: mixed library, every part on hevc_nvenc, 2 without GPU decode" \
+        "$(grep '^command=' <<<"$dry" | grep hevc_nvenc | grep -vc -- '-hwaccel cuda'),$(grep '^command=' <<<"$dry" | grep -c libx265)" "2,0"
     dry="$("$CORE" merge --gpu nvenc --dry-run "$WORK/Tags" 2>/dev/null)"
-    grep -q '^note=  Encoder: GPU (hevc_nvenc, full NVENC transcode).$' <<<"$dry" && pass "gpu merge: same-size library on the GPU" || fail "gpu merge: same-size library on the GPU"
+    grep -q '^note=  Encoder: GPU (NVENC, hevc_nvenc).$' <<<"$dry" && pass "gpu merge: same-size library on the GPU" || fail "gpu merge: same-size library on the GPU"
     check "gpu merge: part commands decode and scale on the GPU" "$(grep '^command=' <<<"$dry" | head -n 2 | grep -c -- '-hwaccel cuda -hwaccel_output_format cuda .*-filter:v scale_cuda=format=nv12 -c:v hevc_nvenc')" "2"
     dry="$("$CORE" merge --gpu nvenc --mode target-size --dry-run "$WORK/Tags" 2>/dev/null)"
     grep -q '^note=  2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly).$' <<<"$dry" && pass "gpu merge: target size on the CPU" || fail "gpu merge: target size on the CPU"
@@ -257,6 +277,27 @@ gpu_merge_tests() {
     rm -f -- "$out"
 }
 
+# Most videos above 1080p: the output is 1080p, with --resolution original it keeps their size
+resolution_tests() {
+    local result dry
+    mkdir -p "$WORK/Big"
+    src -f lavfi -i testsrc2=s=2560x1440:r=10:d=1 -c:v libx264 -preset ultrafast "$WORK/Big/1.mp4"
+    cp "$WORK/Big/1.mp4" "$WORK/Big/2.mp4"
+    src -f lavfi -i testsrc2=s=1920x1080:r=10:d=1 -c:v libx264 -preset ultrafast "$WORK/Big/3.mp4"
+    src -f lavfi -i testsrc2=s=640x480:r=10:d=1 -c:v libx264 -preset ultrafast "$WORK/Big/4.mp4"
+    check "resolution: scan shows the size above 1080p" "$("$CORE" merge-scan "$WORK/Big" 2>/dev/null | value_of above_1080p_one)" "2560x1440"
+    check "resolution: scan of a 720p library" "$("$CORE" merge-scan "$LIB" 2>/dev/null | value_of above_1080p_one)" ""
+    dry="$("$CORE" merge --gpu nvenc --dry-run "$WORK/Big" 2>/dev/null)"
+    check "resolution: the GPU scales the 1440p videos, only the 480p video is decoded on the CPU" \
+        "$(grep -c 'scale_cuda=1920:1080:format=nv12.*setsar=1' <<<"$dry"),$(grep '^command=' <<<"$dry" | grep hevc_nvenc | grep -vc -- '-hwaccel cuda')" "2,1"
+    result="$("$CORE" merge "$WORK/Big" 2>/dev/null)"
+    check "resolution: merge to 1080p" "$(value_of result <<<"$result"),$(probe v:0 width,height,sample_aspect_ratio "$WORK/Big.mp4"),$(ffmpeg -v error -nostdin -i "$WORK/Big.mp4" -f null - 2>&1 | head -n 3)" "done,1920,1080,1:1,"
+    rm -f -- "$WORK/Big.mp4"
+    result="$("$CORE" merge --resolution original "$WORK/Big" 2>/dev/null)"
+    check "resolution: merge with the original size" "$(value_of result <<<"$result"),$(probe v:0 width,height "$WORK/Big.mp4")" "done,2560,1440"
+    rm -f -- "$WORK/Big.mp4"
+}
+
 av1_tests() {
     local result out
     result="$("$CORE" merge --codec av1 --per-folder yes --subtitles embed "$LIB" 2>/dev/null)"
@@ -264,7 +305,50 @@ av1_tests() {
     out="$WORK/2. Basics.mp4"
     check "AV1: av1 video (no hvc1 tag), 4 subtitle tracks (eng, und, en, hi)" "$(probe v:0 codec_name "$out"),$(probe s codec_name "$out" | wc -l)" "av1,4"
     check "AV1: decodes without errors" "$(ffmpeg -v error -nostdin -i "$out" -f null - 2>&1 | head -n 3)" ""
+
+    # SVT-AV1 stops above 240 fps. Uneven frame times in WebM (browser recording) count as 1000 fps.
+    mkdir -p "$WORK/Fast"
+    src -f lavfi -i testsrc2=s=320x180:r=1000:d=2 -vf "select='not(mod(n,33))+not(mod(n,47))'" -fps_mode vfr -c:v libvpx -deadline realtime -cpu-used 8 "$WORK/Fast/1. browser.webm"
+    cp "$WORK/Fast/1. browser.webm" "$WORK/Fast/3. browser.webm"
+    src -f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v libx264 "$WORK/Fast/2. normal.mp4"
+    check "AV1 1000 fps: original = 240 for every part" "$("$CORE" merge --codec av1 --dry-run "$WORK/Fast" 2>/dev/null | grep -c -e '-svtav1-params tune=0:keyint=5s -r 240/1 ')" "3"
+    check "AV1 1000 fps: a chosen FPS stays" "$("$CORE" merge --codec av1 --fps 60 --dry-run "$WORK/Fast" 2>/dev/null | grep -c -e '-svtav1-params tune=0:keyint=5s -fpsmax 60 ')" "3"
+    result="$("$CORE" merge --codec av1 --fps vfr --subtitles none "$WORK/Fast" 2>/dev/null)"
+    check "AV1 1000 fps, VFR: the merge works" "$(value_of result <<<"$result")" "done"
+    check "AV1 1000 fps, VFR: decodes without errors" "$(ffmpeg -v error -nostdin -i "$WORK/Fast.mp4" -enc_time_base:v demux -f null - 2>&1 | head -n 3)" ""
+    # VFR keeps the frame rate of every video: the parts get another frame rate and level in their headers
+    rm -f -- "$WORK/Fast.mp4"
+    result="$("$CORE" merge --fps vfr --subtitles none "$WORK/Fast" 2>/dev/null)"
+    check "HEVC 1000 fps, VFR: the merge works" "$(value_of result <<<"$result")" "done"
+    # shortcut: at the border of two uneven parts the first frames of the next part can come a few ms early (B-frames need an
+    # earlier decode time than the last part leaves); "-bf 0" for these merges would fix it, but makes bigger files
+    check "HEVC 1000 fps, VFR: decodes without errors" "$(ffmpeg -v error -nostdin -i "$WORK/Fast.mp4" -enc_time_base:v demux -f null - 2>&1 | grep -v monoton | head -n 3)" ""
+    mkdir -p "$WORK/Rates"
+    src -f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v libx264 "$WORK/Rates/1. thirty.mp4"
+    src -f lavfi -i testsrc2=s=320x180:r=25:d=1 -c:v libx264 "$WORK/Rates/2. twenty five.mp4"
+    src -f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v libx264 "$WORK/Rates/3. thirty.mp4"
+    check "HEVC 25 and 30 fps, FPS 60: the merge works" "$("$CORE" merge --fps 60 "$WORK/Rates" 2>/dev/null | sed -n 's/^result=//p')" "done"
+    check "HEVC 25 and 30 fps, FPS 60: 85 frames" "$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of csv=p=0 "$WORK/Rates.mp4")" "85"
+    # Another time base in the 25 fps part would play it at the wrong speed and leave a hole after it
+    check "HEVC 25 and 30 fps, FPS 60: no hole between the frames" "$(ffprobe -v error -select_streams v:0 -show_entries packet=pts_time -of csv=p=0 "$WORK/Rates.mp4" | tr -d , | sort -n | awk 'NR > 1 && $1 - last > 0.05 { holes++ } { last = $1 } END { print NR, holes + 0, (last > 2.9) }')" "85 0 1"
+    check "HEVC 1000 fps, VFR: the highest level" "$(ffprobe -v error -select_streams v:0 -show_entries stream=level -of csv=p=0 "$WORK/Fast.mp4")" "120"
     rm -f -- "$WORK"/*.mp4
+}
+
+# Audio that starts 1 s after its video (MKV, WMV): the sound must stay at the same place of the picture
+late_audio_tests() {
+    mkdir -p "$WORK/Late"
+    src -f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v libx264 "$WORK/Late/1. no audio.mp4"
+    src -f lavfi -i testsrc2=s=320x180:r=30:d=2 -itsoffset 1 -f lavfi -i sine=d=1 -ac 2 -c:v libx264 -c:a aac "$WORK/Late/2. late.mkv"
+    local mode start
+    for mode in "reduce 2.0" "speedup 1.0"; do
+        "$CORE" merge --mode "${mode% *}" "$WORK/Late" > /dev/null 2> "$WORK/late.err"
+        start="$(ffmpeg -v info -nostdin -i "$WORK/Late.mp4" -af silencedetect=n=-35dB:d=0.1 -vn -f null - 2>&1 | sed -n 's/.*silence_end: \([0-9.]*\).*/\1/p' | head -n 1)"
+        awk -v s="$start" -v want="${mode#* }" 'BEGIN { exit !(s > want - 0.05 && s < want + 0.05) }' &&
+            pass "late audio, ${mode% *}: the sound starts at ${mode#* } s" || fail "late audio, ${mode% *}: the sound starts at ${start:-nothing}, not ${mode#* } s"
+        check "late audio, ${mode% *}: no timestamp warning in the join" "$(grep -c -i monoton "$WORK/late.err")" "0"
+        rm -f -- "$WORK/Late.mp4"
+    done
 }
 
 echo "Making the test library in $WORK ..."
@@ -278,6 +362,8 @@ lossless_tests
 resume_tests
 header_tests
 gpu_merge_tests
+resolution_tests
+late_audio_tests
 av1_tests
 echo "failures: $FAILURES"
 [ "$FAILURES" -eq 0 ]

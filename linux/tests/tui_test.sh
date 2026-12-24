@@ -61,8 +61,8 @@ wait_gone() {
 # (one click is enough when the field is selected already)
 open_browser_by_click() {
     click_on "Video    "
-    wait_for "Enter: open / choose" 1 || click_on "Video    "
-    expect "$1" "Enter: open / choose"
+    wait_for "Open / choose" 1 || click_on "Video    "
+    expect "$1" "Open / choose"
 }
 
 # Waits for the end of the left/right check (its progress text says "Start is possible when it is done", wrapped)
@@ -78,8 +78,8 @@ type_text() { tmux send-keys -t "$SESSION" -l -- "$1"; sleep 0.2; }
 mouse() { tmux send-keys -t "$SESSION" -l -- "$(printf '\033[<%s;%s;%s%s' "$1" "$2" "$3" "$4")"; }
 click_at() { mouse "${3:-0}" "$1" "$2" M; mouse "${3:-0}" "$1" "$2" m; sleep 0.3; }
 
-# The Start button of the form (the 15-column label space before it; "Start" alone is also in other texts)
-START_BUTTON="               Start "
+# The Start button of the form ("Start" alone is also in other texts)
+START_BUTTON="► Start"
 
 # Clicks on the first place TEXT is shown (button: 0 left, 2 right)
 click_on() {
@@ -108,27 +108,29 @@ make_test_videos() {
     ffmpeg -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=120 -f lavfi -i sine=f=440:d=120 -ac 2 -c:v libx264 -preset ultrafast -c:a aac long.mp4
 }
 
+# start_app <columns> <rows> [more variables, e.g. HEVC_CORE=...]
 start_app() {
     tmux new-session -d -s "$SESSION" -x "$1" -y "$2" bash --norc
     # its own HOME: the settings file of the user is not read or changed
-    key "HOME=$WORK/home XDG_CONFIG_HOME=$WORK/home/.config XDG_STATE_HOME=$WORK/home/.local/state $(printf '%q' "$APP")" Enter
+    key "HOME=$WORK/home XDG_CONFIG_HOME=$WORK/home/.config XDG_STATE_HOME=$WORK/home/.local/state ${3:-} $(printf '%q' "$APP")" Enter
     expect "app starts" "HEVC Transcoder" 10
 }
 
 keyboard_tests() {
+    expect "header: output format" "HEVC Transcoder  Output is always .mp4"
     key '?'
     expect "key ?: help" "Help (any key: close)"
     expect "help names the mouse" "selecting text in the terminal: hold Shift"
     key x
     expect_not "any key closes the help" "Help (any key: close)"
     key s
-    expect "key s: settings" "Settings (Left/Right: change"
+    expect "key s: settings" "╭ Settings "
     key Escape
-    expect_not "Esc closes the settings" "Settings (Left/Right: change"
-    key 3
-    expect "key 3: Speed up tab" "╭ Speed up "
+    expect_not "Esc closes the settings" "╭ Settings "
+    key 2
+    expect "key 2: Reduce with Speed Up tab" "╭ Reduce with Speed Up "
     key 1
-    expect "key 1: Reduce quality tab" "╭ Reduce quality "
+    expect "key 1: Reduce File Size tab" "╭ Reduce File Size "
     key Enter
     type_text "$WORK/clip.mp4"
     key Enter
@@ -140,6 +142,10 @@ keyboard_tests() {
 gpu_ui_tests() {
     if [ -z "$("$HERE/../core/hevc-core.sh" gpu-detect | grep '^gpu_kind=' | cut -d= -f2)" ]; then
         expect "gpu-detect result in the log" "GPU: no GPU encoder works (NVENC, QSV and VAAPI test encodes)" 60
+        key s
+        expect_not "no NVIDIA GPU: no FFmpeg row in the settings" "FFmpeg     <"
+        key Escape
+        expect_not "no NVIDIA GPU: no warning sign" "⚠"
     else
         expect "gpu-detect result in the log" "GPU: " 60
     fi
@@ -155,19 +161,19 @@ gpu_ui_tests() {
 }
 
 mouse_tests() {
-    click_on "3 Speed up"
-    expect "click tab 3" "╭ Speed up "
-    click_on "5 Merge library"
-    expect "click tab 5" "╭ Merge library "
-    click_on "1 Reduce quality"
-    expect "click tab 1" "╭ Reduce quality "
+    click_on "2 Reduce with Speed Up"
+    expect "click tab 2" "╭ Reduce with Speed Up "
+    click_on "4 Merge Library"
+    expect "click tab 4" "╭ Merge Library "
+    click_on "1 Reduce File Size"
+    expect "click tab 1" "╭ Reduce File Size "
 
     click_on "Codec    "
     expect_selected "click selects Codec" "Codec    "
     click_on "Codec    "
-    expect "second click: next choice (AV1)" "AV1 (SVT-AV1"
+    expect "second click: next choice (AV1)" "AV1 (newer"
     click_on "Codec    " 2
-    expect "right click: previous choice (HEVC)" "< > HEVC (x265)"
+    expect "right click: previous choice (HEVC)" "< > HEVC (H.265)"
     wheel_on "Codec    " down
     expect_selected "wheel down: next field" "Video quality"
     wheel_on "Codec    " up
@@ -175,19 +181,19 @@ mouse_tests() {
 
     open_browser_by_click "click the selected Video field: browser"
     click_at 1 1
-    expect_not "click outside: browser closed" "Enter: open / choose"
+    expect_not "click outside: browser closed" "Open / choose"
     click_on "Video    "
-    expect "browser again" "Enter: open / choose"
+    expect "browser again" "Open / choose"
     click_on "long.mp4"
     click_on "long.mp4"
     expect "click the selected entry: video chosen" "h264 1280x720"
     wait_audio_check "left/right check of long.mp4"
 
     click_on "$START_BUTTON"
-    expect "one click on Start: encoding" "Encoding..." 10
+    expect "one click on Start: encoding" "■ Cancel encode" 10
     click_on "Video    "
     click_on "Video    "
-    expect_not "while encoding: no browser" "Enter: open / choose"
+    expect_not "while encoding: no browser" "Open / choose"
     wheel_on "Log (PgUp" up
     key Escape
     expect "Esc: cancel question" "Cancel the encode?"
@@ -196,17 +202,29 @@ mouse_tests() {
     wheel_on "Cancel the encode?" down
     expect "question stays after clicks and the wheel" "Cancel the encode?"
     key n
-    expect "n: still encoding" "Encoding..."
+    expect "n: still encoding" "■ Cancel encode"
+    click_on "■ Cancel encode"
+    expect "Cancel button: question" "Cancel the encode?"
+    click_on " n  No"
+    expect "No button: still encoding" "■ Cancel encode"
     key Escape
-    key y
-    expect "Esc + y: cancelled" "Cancelled" 10
+    click_on " y  Yes"
+    expect "Esc + Yes button: cancelled" "Cancelled" 10
 
     key s
     click_on "Theme   "
-    expect "click the selected settings row: theme changes" "theme (Light)"
+    expect "click the selected settings row: theme changes" "Theme: Light"
+    key Left
+    key Left
+    expect "Left: back over the first theme to the last one" "Theme: Solarized Light"
+    click_on "Esc  Close"
+    expect_not "Close button: settings closed" "╭ Settings "
+    click_on " t  Theme"
+    expect "click on the Theme button: next theme" "Theme: Dark"
+    click_on " s  Settings"
+    expect "click on the Settings button" "╭ Settings "
     click_at 1 1
-    expect_not "click outside: settings closed" "Settings (Left/Right: change"
-    key t
+    expect_not "click outside: settings closed" "╭ Settings "
     key '?'
     click_at 1 1
     expect_not "click closes the help" "Help (any key: close)"
@@ -224,10 +242,11 @@ mouse_tests() {
 newest_clip_output() { ls -t -- "$WORK"/clip_output*.mp4 2>/dev/null | head -n 1; }
 probe() { ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of csv=p=0 "$3" | head -n 1; }
 
-# Tabs 2-4 with the short clip (3 s, the same sine left and right): WhatsApp 180 MB, Speed up, All in one
+# Tabs 2 and 3 with the short clip (3 s, the same sine left and right): WhatsApp normal, Reduce with Speed Up, WhatsApp detailed
 tab_tests() {
-    key 2
-    expect "key 2: WhatsApp tab" "╭ WhatsApp 180 MB "
+    key 3
+    expect "key 3: WhatsApp tab" "╭ WhatsApp 180MB "
+    expect "WhatsApp: mode Normal by default" "Normal (2-pass to 180MB)"
     expect_not "WhatsApp: no Video quality field" "Video quality"
     expect_not "WhatsApp: no Audio list" "Audio          "
     expect "WhatsApp: audio note" "Audio: Opus 64k mono if left and right are the"
@@ -242,8 +261,8 @@ tab_tests() {
     fi
     if [ -z "$(find "$WORK" -maxdepth 1 -name 'x265_2pass.log*')" ]; then pass "WhatsApp: 2-pass statistics deleted"; else fail "WhatsApp: 2-pass statistics left"; fi
 
-    key 3
-    expect "key 3: Speed up tab with the form" "╭ Speed up "
+    key 2
+    expect "key 2: Reduce with Speed Up tab with the form" "╭ Reduce with Speed Up "
     expect "Speed up: ratio field, default 2x" "2x (default)"
     click_on "Speed up       "
     click_on "Speed up       "
@@ -265,27 +284,78 @@ tab_tests() {
     click_on "Video quality"
     key Right
     key Right
-    expect "Reduce quality: Lossless chosen" "< > Lossless"
-    key 3
-    expect "Speed up: Lossless of Reduce quality counts as Good" "Good (Recommended, CRF 28)"
+    expect "Reduce File Size: Lossless chosen" "< > Lossless"
+    key 2
+    expect "Speed up: Lossless of Reduce File Size counts as Good" "Good (Recommended, CRF 28)"
     key 1
-    expect "Reduce quality keeps Lossless" "Lossless"
+    expect "Reduce File Size keeps Lossless" "Lossless"
     key Left
     key Left
     key Left
-    expect "Reduce quality: back to Good" "< > Good (Recommended, CRF 28)"
+    expect "Reduce File Size: back to Good" "< > Good (Recommended, CRF 28)"
 
-    key 4
-    expect "key 4: All in one tab" "╭ All in one "
-    expect "All in one: 2-pass audio note" "If the 2-pass to 180MB is needed"
+    key 3
+    click_on "Mode           "
+    click_on "Mode           "
+    expect "WhatsApp: mode Detailed" "Detailed (choose speed up, quality and audio, then 180MB)"
+    expect "WhatsApp detailed: ratio field" "Speed up       2x (default)"
+    expect "WhatsApp detailed: quality field" "Video quality  Good"
+    expect "WhatsApp detailed: 2-pass audio note" "If the 2-pass to 180MB is needed"
     click_on "$START_BUTTON"
-    expect "All in one: small speed-up is the output" "already under 180MB" 60
-    expect "All in one: done" "DONE: output file name" 60
-    if [ -z "$(find "$WORK" -maxdepth 1 -name 'temp*.mp4')" ]; then pass "All in one: temp file gone"; else fail "All in one: temp file left"; fi
+    expect "WhatsApp detailed: small speed-up is the output" "already under 180MB" 60
+    expect "WhatsApp detailed: done" "DONE: output file name" 60
+    if [ -z "$(find "$WORK" -maxdepth 1 -name 'temp*.mp4')" ]; then pass "WhatsApp detailed: temp file gone"; else fail "WhatsApp detailed: temp file left"; fi
+    click_on "Mode           "
+    key Right
+    expect "WhatsApp: mode Input File Size" "Input File Size (type the target size in MB, 2-pass)"
+    expect "Input File Size: size field" "Target size MB 180 (the output file)"
+    click_on "Target size MB "
+    key Enter
+    key C-u
+    type_text "1"
+    key Enter
+    # 1 x 8000 / 3 s - 64 (left and right the same)
+    expect "Input File Size: the calculated bitrate" "2602 kbit/s"
+    click_on "$START_BUTTON"
+    expect "Input File Size: done" "2-pass to 1MB" 60
+    wait_gone "Encoding" 60
+    out="$(newest_clip_output)"
+    if [ "$(stat -c %s "$out")" -lt 1200000 ]; then pass "Input File Size 1 MB: $(stat -c %s "$out") bytes"; else fail "Input File Size 1 MB: $(stat -c %s "$out") bytes"; fi
+    click_on "Target size MB "
+    key Enter
+    key C-u
+    type_text "180"
+    key Enter
+    click_on "Mode           "
+    key Right
+    expect "WhatsApp: back to Normal" "Normal (2-pass to 180MB)"
     key 1
+
+    # Resolution: asked only above 1080p
+    expect_not "Resolution: not asked for a 360p video" "Resolution     "
+    ffmpeg -v error -y -f lavfi -i testsrc2=s=2560x1440:r=10:d=1 -c:v libx264 -preset ultrafast "$WORK/big.mp4"
+    click_on "Video    "
+    key Enter
+    key C-u
+    type_text "$WORK/big.mp4"
+    key Enter
+    expect "Resolution: 1080p is the default" "Resolution     2560x1440 to 1080p (default)"
+    click_on "$START_BUTTON"
+    expect "Resolution: done" "DONE: output file name is $WORK/big_output.mp4" 60
+    if [ "$(probe v:0 width,height "$WORK/big_output.mp4")" = "1920,1080" ]; then pass "Resolution: 1920x1080"; else fail "Resolution: $(probe v:0 width,height "$WORK/big_output.mp4")"; fi
+    click_on "Resolution     "
+    click_on "Resolution     "
+    expect "Resolution: Keep original" "Keep original (no change)"
+    key Left
+    click_on "Video    "
+    key Enter
+    key C-u
+    type_text "$WORK/clip.mp4"
+    key Enter
+    wait_audio_check "Resolution: back to the short clip"
 }
 
-# Merge library: a small library (2 videos at the top, 1 in a subfolder, a WebVTT file), typed path, scan, audio check of all
+# Merge Library: a small library (2 videos at the top, 1 in a subfolder, a WebVTT file), typed path, scan, audio check of all
 # videos, fields by mode, a real merge
 merge_tab_tests() {
     mkdir -p "$WORK/Lib/Sub"
@@ -293,8 +363,8 @@ merge_tab_tests() {
     ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360:r=30:d=2 -f lavfi -i sine=f=550:d=2 -ac 2 -c:v libx264 -c:a aac "$WORK/Lib/2. b.mp4"
     printf 'WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nHello\n' > "$WORK/Lib/2. b.vtt"
     ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360:r=30:d=2 -f lavfi -i sine=f=660:d=2 -ac 2 -c:v libx264 -c:a aac "$WORK/Lib/Sub/1. c.mp4"
-    key 5
-    expect "key 5: Merge library tab with its form" "Library        (Enter: type a folder, b: browse)"
+    key 4
+    expect "key 4: Merge Library tab with its form" "Library        (Enter: type a folder, b: browse)"
     click_on "Library        "
     key Enter
     type_text "$WORK/Lib"
@@ -333,7 +403,7 @@ small_window_tests() {
     sleep 0.5
     local i
     for i in 1 2 3 4 5 6 7 8 9 10 11 12; do wheel_on "Codec    " down; done
-    expect "small window: form scrolled to Start" "$START_BUTTON"
+    expect "small window: Start is shown" "$START_BUTTON"
     click_on "Video quality"
     expect_selected "small window: click selects the field under the mouse" "Video quality"
     click_on "Video quality"
@@ -348,6 +418,81 @@ quit_tests() {
     if [ "$flag" = 0 ]; then pass "after quit the terminal reports no mouse events"; else fail "after quit the mouse reporting is still on"; fi
 }
 
+# An NVIDIA GPU with a driver older than 610, played by a small script in place of the backend (HEVC_CORE): the warning sign
+# next to "settings", the FFmpeg row, its question, 8.1 and back. In a small terminal (80 x 24), where the row must still fit.
+# The real download is tested in core_test.sh.
+old_driver_tests() {
+    local core="$WORK/old-driver-core.sh"
+    cat > "$core" <<'SH'
+#!/usr/bin/env bash
+chosen="$HOME/ffmpeg-8.1-chosen"
+case "$1" in
+    gpu-detect)
+        if [ -e "$chosen" ]; then
+            printf 'ffmpeg_use=8.1\ngpu_kind=nvenc\ngpu_name=Test GPU\ngpu_hevc=yes\ngpu_av1=no\n'
+        else
+            printf 'gpu_note=NVIDIA GPU found, but its driver is too old\ngpu_kind=\ngpu_hevc=no\ngpu_av1=no\n'
+        fi ;;
+    ffmpeg-use)
+        echo "note=ffmpeg-use $2 was called"
+        if [ "$2" = 8.1 ]; then : > "$chosen"; else rm -f "$chosen"; fi ;;
+esac
+SH
+    chmod +x "$core"
+    start_app 80 24 "HEVC_CORE=$(printf '%q' "$core")"
+    expect "old driver: warning sign next to settings" "Settings ⚠"
+    expect "old driver: the reason beside the form" "driver is too old for FFmpeg"
+    expect "80 columns: all tabs fit" "4 Merge Library"
+    click_on "4 Merge Library"
+    expect "80 columns: click the last tab" "╭ Merge Library "
+    click_on "2 Reduce with Speed Up"
+    expect "80 columns: click tab 2" "╭ Reduce with Speed Up "
+    key 1
+    key s
+    expect "80 columns: short header" "HEVC Transcoder  Output: .mp4"
+    expect "old driver: FFmpeg row" "FFmpeg     < 9.1 > ⚠ GPU needs 8.1"
+    key Up
+    key Right
+    expect "FFmpeg row: question" "Download FFmpeg 8.1"
+    expect "FFmpeg row: whole question fits" "use the GPU now?"
+    key n
+    expect_not "n: FFmpeg is not changed" "ffmpeg-use 8.1 was called"
+    key s
+    click_on "FFmpeg     "
+    click_on "FFmpeg     "
+    expect "mouse: second click asks too" "Download FFmpeg 8.1"
+    key y
+    expect "y: ffmpeg-use 8.1 runs, then the GPU is found" "GPU: Test GPU (NVENC: HEVC yes, AV1 no)."
+    expect_not "FFmpeg 8.1: no warning sign" "⚠"
+    key s
+    expect "FFmpeg 8.1: the row stays, to go back" "FFmpeg     < 8.1 > for old drivers"
+    key Up
+    key Enter
+    expect "back to 9.1: question" "Use FFmpeg 9.1 again"
+    key y
+    expect "back to 9.1: warning sign again" "Settings ⚠"
+    key q
+    tmux kill-session -t "$SESSION" 2>/dev/null
+}
+
+# Two GPUs, played by a small script: the first encodes only HEVC, so AV1 goes to the second one
+second_gpu_tests() {
+    local core="$WORK/two-gpus-core.sh"
+    cat > "$core" <<'SH'
+#!/usr/bin/env bash
+[ "$1" = gpu-detect ] && printf 'gpu_kind=nvenc\ngpu_name=First GPU\ngpu_hevc=yes\ngpu_av1=no\ngpu_second_kind=qsv\ngpu_second_name=Second GPU\n'
+SH
+    chmod +x "$core"
+    start_app 130 40 "HEVC_CORE=$(printf '%q' "$core")"
+    expect "two GPUs: HEVC on the first" "GPU: First GPU (hevc_nvenc"
+    click_on "Codec    "
+    click_on "Codec    "
+    expect "two GPUs: AV1 on the second" "GPU: Second GPU (av1_qsv"
+    click_on "Codec    "
+    key q
+    tmux kill-session -t "$SESSION" 2>/dev/null
+}
+
 # An encode survives a closed terminal (tmux kill-session sends the same hangup as a dropped SSH connection); started again,
 # the app follows it (re-attach), and shows an encode that ended while it was closed
 JOBS_FOLDER="$WORK/home/.local/state/hevc-transcoder/jobs"
@@ -357,14 +502,14 @@ start_long_encode() {
     key 1
     # a click on the Video field selects it; if it was selected already, the click opens the browser, which Esc closes
     click_on "Video    "
-    wait_for "Enter: open / choose" 1 && key Escape
+    wait_for "Open / choose" 1 && key Escape
     key Enter
     type_text "$WORK/long.mp4"
     key Enter
     expect "$1: video read" "h264 1280x720"
     wait_gone "Start is possible" 120
     click_on "$START_BUTTON"
-    expect "$1: encoding" "Encoding..." 10
+    expect "$1: encoding" "■ Cancel encode" 10
 }
 
 reattach_tests() {
@@ -407,6 +552,9 @@ tab_tests
 merge_tab_tests
 small_window_tests
 quit_tests
+tmux kill-session -t "$SESSION" 2>/dev/null
+old_driver_tests
+second_gpu_tests
 reattach_tests
 tmux kill-session -t "$SESSION" 2>/dev/null
 echo "failures: $FAILURES"

@@ -14,7 +14,8 @@ $repoFolder = Split-Path $PSScriptRoot -Parent
 # Functions copied from ReduceVideoQuality.ps1 into Merger.ps1
 $MERGER_SHARED_FUNCTIONS = @(
     "Get-FfmpegVersionText", "ConvertTo-FullVersion", "Install-OrUpdateFfmpeg", "Get-IntelGpu",
-    "Get-CpuPixelFormat", "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderArgs", "Test-OutputHasVideo",
+    "Get-CpuPixelFormat", "Test-GpuDecodesCodec", "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderName", "Get-VideoTagArgs",
+    "Get-SvtAv1Settings", "Get-VideoEncoderArgs", "Test-OutputHasVideo",
     "Get-LosslessVideoEstimateMB", "Get-VideoQualityCrf", "Get-Preset", "Get-FpsSettings", "Get-LosslessFpsSettings", "Get-VfrFilter", "Get-VfrType",
     "Get-SpeedUpRatioList", "Test-SpeedUpWithoutAudio", "Get-SpeedUpRatio", "Get-AtempoFilter",
     "Get-AudioBitrateKbps", "Get-AudioCodecName", "Get-AudioChannelCount", "Get-AudioChoiceList", "Get-AudioTypeTexts", "Get-MonoTexts",
@@ -28,7 +29,8 @@ $GUI_SHARED_FUNCTIONS = @(
     "Get-CpuPixelFormat", "Get-IntelGpu", "Get-AudioBitrateKbps", "Get-AudioCodecName",
     "Get-AudioChannelCount", "Get-AudioChoiceList", "Get-AudioTypeTexts", "Get-MonoTexts", "Get-AudioChoiceRules", "Get-AudioArgs",
     "Get-SizeTargetAudio", "Get-StereoCorrelation", "Invoke-MonoCheck", "Start-MonoCheck", "Stop-MonoCheck", "Get-MonoCheckProgressText",
-    "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderArgs", "Test-OutputHasVideo", "Get-ReduceQualityCommand",
+    "Test-GpuDecodesCodec", "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderName", "Get-VideoTagArgs", "Get-SvtAv1Settings",
+    "Get-VideoEncoderArgs", "Test-OutputHasVideo", "Get-ReduceQualityCommand",
     "Get-LosslessVideoEstimateMB", "Get-AudioEstimateMB", "Get-VfrFilter", "Get-SpeedUpRatioList",
     "Test-SpeedUpWithoutAudio", "Get-AtempoFilter", "Get-SpeedUpCommand"
 )
@@ -36,15 +38,15 @@ $GUI_SHARED_FUNCTIONS = @(
 # Functions copied from src\Merger.template.ps1 into HEVCTranscoderGUI.ps1 (the merge work, without the questions)
 $GUI_MERGE_FUNCTIONS = @(
     "Get-HumanSortKey", "Get-LibraryVideoFiles", "Get-MergeVideoInfo", "Get-MergeGroups", "Get-MostCommonValue",
-    "Get-MergeVideoFormat", "Test-MergeLosslessPossible", "Get-MergeAacBitrateKbps", "Format-DecimalSeconds",
+    "Get-Size1080p", "Get-MergeVideoFormat", "Test-MergeLosslessPossible", "Get-MergeAacBitrateKbps", "Format-DecimalSeconds",
     "Test-Utf8File", "Get-FolderVideoNames", "Get-SubtitleSources", "Get-MergeSubtitleLabels", "ConvertTo-VttMilliseconds",
     "Format-VttTime", "Read-VttFile", "Write-MergeTextFile", "Write-MergedSubtitles", "Write-MergeChapters",
-    "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Get-MergeGpuProblem", "Test-MergeNeedsScaling",
-    "Get-MergePartCommands", "Set-MergePartCommands", "Get-MergePlan", "Get-HevcParameterSets",
+    "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Get-MergeCpuDecodeReason", "Test-MergeNeedsScaling", "Test-MergeOtherSize",
+    "Get-MergePartCommands", "Set-MergePartCommands", "Get-MergePlan", "Get-VideoHeaders",
     "Get-MergeJoinCommand", "Remove-MergeParts", "Get-TotalDuration", "Get-MergeLosslessEstimateMB", "Format-VideoCount", "Test-PathInsideFolder",
     "Format-Duration", "Test-MergePartDone", "Get-MergePartWorkSeconds", "Get-MergePartWorkLeft", "New-MergeProgress",
     "Start-MergeWork", "Complete-MergeWork", "Get-MergeSecondsLeft", "Invoke-MergeGroup",
-    "Get-MergePartsWithOtherHeaders", "Get-HevcColourFields", "Set-MergePartColourFields", "Repair-MergePartColourFields", "Get-MergeStaleParts"
+    "Get-MergePartsWithOtherHeaders", "Get-VideoHeaderFields", "Set-MergePartColourFields", "Repair-MergePartColourFields", "Get-MergeStaleParts"
 )
 
 # Returns the text of one function: the comment lines right above it, and the function up to its closing "}"

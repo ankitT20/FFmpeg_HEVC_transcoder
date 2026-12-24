@@ -1,6 +1,6 @@
 # HEVC Transcoder (GUI)
 # Window version of ReduceVideoQuality.ps1 and Merger.ps1: same options, same ffmpeg commands, output is tuned 8-bit HEVC.
-# The "AV1 CPU (Beta)" tab (only in this window) makes AV1 with SVT-AV1 on the CPU, see Get-Av1Command.
+# AV1 (the Codec option of every tab) is only in this window: av1_qsv on the Intel GPU if it encodes AV1, else SVT-AV1 on the CPU.
 #
 # HEVCTranscoderGUI.ps1 is built by src\Build.ps1 from src\HEVCTranscoderGUI.template.ps1, src\HEVCTranscoderGUI.xaml
 # and functions copied from ReduceVideoQuality.ps1 and src\Merger.template.ps1. To change it, change those files and run src\Build.ps1.
@@ -26,7 +26,7 @@
 # At startup FFmpeg is updated only if the installed version is older than this
 $REQUIRED_FFMPEG_VER = "9.1"
 
-$APP_VERSION = "1.0"
+$APP_VERSION = "1.0.0"
 $GITHUB_URL = "https://github.com/ankitT20/FFmpeg_HEVC_transcoder"
 $GUI_SCRIPT_URL = "https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/HEVCTranscoderGUI.ps1"
 $SETTINGS_FILE = Join-Path $env:APPDATA "HEVCTranscoder\settings.json"
@@ -567,15 +567,26 @@ function Get-MonoCheckProgressText {
     return "$percent%"
 }
 
+# Returns $true if the Intel GPU decodes this video codec (tested): full QSV transcode.
+# For other video (e.g. MPEG-4/DivX/Xvid, WMV, ProRes) "-hwaccel qsv" wrote no frames or hung in tests, so the CPU decodes it
+# (without -hwaccel) and the GPU encodes it
+function Test-GpuDecodesCodec {
+    param (
+        [string]$videoCodec
+    )
+    return ($videoCodec -in @("h264", "hevc", "mpeg2video", "vp9", "av1"))
+}
+
 # Input options
 #   GPU: -hwaccel qsv -hwaccel_output_format qsv = decode on the GPU and keep the frames in GPU memory (full QSV transcode)
-#   CPU: decode on the CPU (full software transcode)
+#   CPU, or cpuDecode: decode on the CPU
 function Get-InputArgs {
     param (
         [bool]$useGpu,
-        [string]$filename
+        [string]$filename,
+        [bool]$cpuDecode = $false
     )
-    if ($useGpu) {
+    if ($useGpu -and -not $cpuDecode) {
         return "-hwaccel qsv -hwaccel_output_format qsv -i `"$filename`""
     }
     return "-i `"$filename`""
@@ -587,30 +598,40 @@ function Get-InputArgs {
 #        vpp_qsv=tonemap=1:...  = tone mapping HDR to SDR (BT.709 colours) on the GPU, output 8-bit
 #        "VFR cap" (fps + mpdecimate) cannot run on GPU frames, so hwdownload first copies the frames to normal memory,
 #        and format=nv12/p010 after it gives the encoder the pixel format it needs
+#   $scale = @{ Gpu = "W:H"; Cpu = "W:H" }: the new size of the picture for the GPU and the CPU filters, "" = the size stays
 #   CPU: 8-bit / 10-bit is done by -pix_fmt in Get-VideoEncoderArgs
 #        zscale + tonemap = tone mapping HDR to SDR (BT.709 colours), "hable" curve
+#   GPU with cpuDecode: the CPU filters, then format=nv12/p010, the pixel format hevc_qsv takes from normal memory
 #   Tone mapping also deletes the HDR metadata (mastering display, content light level), so the SDR file is not marked as HDR
 function Get-VideoFilter {
     param (
         [bool]$useGpu,
         [string]$hdrMode,
         [string]$speedUpFilter,
-        [string]$fpsFilter
+        [string]$fpsFilter,
+        [bool]$cpuDecode = $false,
+        [hashtable]$scale
     )
+    $gpuFilters = $useGpu -and -not $cpuDecode
     $filters = @()
+    $gpuSize = ""
+    if ($gpuFilters -and $scale.Gpu) {
+        $gpuSize = "w=$($scale.Gpu.Replace(':', ':h=')):"
+    } elseif (-not $gpuFilters -and $scale.Cpu) {
+        $filters += "scale=$($scale.Cpu)"
+    }
     if ($speedUpFilter) {
         $filters += $speedUpFilter
     }
-    if ($useGpu) {
-        if ($hdrMode -eq "keep") {
-            $gpuPixelFormat = "p010"
-            $filters += "vpp_qsv=format=p010"
-        } elseif ($hdrMode -eq "tonemap") {
-            $gpuPixelFormat = "nv12"
-            $filters += "vpp_qsv=tonemap=1:format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
+    $gpuPixelFormat = "nv12"
+    if ($hdrMode -eq "keep") {
+        $gpuPixelFormat = "p010"
+    }
+    if ($gpuFilters) {
+        if ($hdrMode -eq "tonemap") {
+            $filters += "vpp_qsv=${gpuSize}tonemap=1:format=nv12:out_color_matrix=bt709:out_color_primaries=bt709:out_color_transfer=bt709"
         } else {
-            $gpuPixelFormat = "nv12"
-            $filters += "vpp_qsv=format=nv12"
+            $filters += "vpp_qsv=${gpuSize}format=$gpuPixelFormat"
         }
     } elseif ($hdrMode -eq "tonemap") {
         $filters += "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
@@ -619,15 +640,74 @@ function Get-VideoFilter {
         $filters += "sidedata=mode=delete:type=MASTERING_DISPLAY_METADATA,sidedata=mode=delete:type=CONTENT_LIGHT_LEVEL"
     }
     if ($fpsFilter) {
-        if ($useGpu) {
+        if ($gpuFilters) {
             $filters += "hwdownload,format=$gpuPixelFormat"
-            $filters += $fpsFilter
-            $filters += "format=$gpuPixelFormat"
-        } else {
-            $filters += $fpsFilter
         }
+        $filters += $fpsFilter
+    }
+    if ($useGpu -and ($cpuDecode -or $fpsFilter)) {
+        $filters += "format=$gpuPixelFormat"
     }
     return ($filters -join ",")
+}
+
+# The name of the video encoder for a codec ("av1", else HEVC), on the GPU or the CPU
+function Get-VideoEncoderName {
+    param (
+        [bool]$useGpu,
+        [string]$codec
+    )
+    if ($codec -eq "av1") {
+        if ($useGpu) { return "av1_qsv" } else { return "libsvtav1" }
+    }
+    if ($useGpu) { return "hevc_qsv" } else { return "libx265" }
+}
+
+# The MP4 tag option: hvc1 for HEVC (Apple devices and WhatsApp need it); ffmpeg writes AV1 with its standard tag "av01"
+function Get-VideoTagArgs {
+    param (
+        [string]$codec
+    )
+    if ($codec -eq "av1") {
+        return ""
+    }
+    return "-tag:v hvc1"
+}
+
+# Settings of SVT-AV1 (libsvtav1, AV1 on the CPU) for a video of this size and frame rate ("N/D"):
+#   Preset  = 0 (slowest, smallest file) to 13 (fastest); medium = 6, slow = 4 (SVT-AV1 documentation: 4 to 6 = balance of
+#             file size and time); above 21012480 pixels (8K) SVT-AV1 stops with preset 4, so slow = 5 there
+#   Params  = tune=0: tuned for visual quality (the default tune=1 is tuned for the PSNR measure)
+#             keyint=5s: a keyframe every 5 seconds (without it one every 5 to 16 seconds, so seeking is slow)
+#   FpsArgs = SVT-AV1 stops above 240 fps (slow motion; browser recordings, their uneven frame times count as 1000 fps):
+#             quality (CRF): the encoder is told 240 fps in Params, every frame keeps its time
+#             2-pass: -fpsmax 240, because a wrong frame rate would miss the target size (not possible with -fps_mode vfr)
+function Get-SvtAv1Settings {
+    param (
+        [long]$width,
+        [long]$height,
+        [string]$frameRate,
+        [string]$preset,
+        [hashtable]$fps,
+        [bool]$twoPass
+    )
+    $settings = @{ Preset = 6; Params = "tune=0:keyint=5s"; FpsArgs = "" }
+    if ($preset -eq "slow") {
+        $settings.Preset = 4
+        if ($width * $height -gt 21012480) {
+            $settings.Preset = 5
+        }
+    }
+    # The other FPS choices already make 60 fps or less
+    $sourceFrameRate = ($fps.Args -eq "") -or ($fps.Filter -like "mpdecimate*")
+    if ($sourceFrameRate -and $frameRate -match "^(\d+)/(\d+)$" -and [long]$matches[1] -gt 240 * [long]$matches[2]) {
+        if ($twoPass -and $fps.Args -eq "") {
+            $settings.FpsArgs = "-fpsmax 240"
+        } else {
+            $settings.Params += ":fps-num=240:fps-denom=1"
+        }
+    }
+    return $settings
 }
 
 # Video encoder options, same quality and preset on GPU and CPU
@@ -640,14 +720,19 @@ function Get-VideoFilter {
 #        frame rate, with uneven frame gaps they go backwards and ffmpeg moves frames to other times
 #        ("Non-monotonic DTS"); without B-frames every frame keeps its exact timestamp
 #   CPU: libx265, -pix_fmt from Get-CpuPixelFormat (8-bit, or 10-bit when HDR is kept)
+#   codec "av1": av1_qsv with the same options (no profile, it follows the pixel format), or libsvtav1 with
+#   svt = Get-SvtAv1Settings; CRF 0 to 63 on the CPU
 function Get-VideoEncoderArgs {
     param (
         [bool]$useGpu,
         [string]$hdrMode,
         [int]$crf,
         [string]$preset,
-        [bool]$vfr
+        [bool]$vfr,
+        [string]$codec = "hevc",
+        [hashtable]$svt
     )
+    $encoder = Get-VideoEncoderName -useGpu $useGpu -codec $codec
     if ($useGpu) {
         $globalQuality = [math]::Min($crf + 1, 51)
         if ($preset -eq "slow") {
@@ -655,9 +740,9 @@ function Get-VideoEncoderArgs {
         } else {
             $gpuPreset = $preset
         }
-        $gpuArgs = "-vcodec hevc_qsv -global_quality:v $globalQuality -preset $gpuPreset"
-        if ($hdrMode -eq "keep") {
-            $gpuArgs = "-vcodec hevc_qsv -profile:v main10 -global_quality:v $globalQuality -preset $gpuPreset"
+        $gpuArgs = "-vcodec $encoder -global_quality:v $globalQuality -preset $gpuPreset"
+        if ($hdrMode -eq "keep" -and $codec -ne "av1") {
+            $gpuArgs = "-vcodec $encoder -profile:v main10 -global_quality:v $globalQuality -preset $gpuPreset"
         }
         if ($vfr) {
             $gpuArgs += " -bf 0"
@@ -665,7 +750,10 @@ function Get-VideoEncoderArgs {
         return $gpuArgs
     }
     $pixelFormat = Get-CpuPixelFormat -hdrMode $hdrMode
-    return "-vcodec libx265 -crf $crf -preset $preset -pix_fmt $pixelFormat"
+    if ($codec -eq "av1") {
+        return "-vcodec $encoder -crf $crf -preset $($svt.Preset) -pix_fmt $pixelFormat -svtav1-params $($svt.Params)"
+    }
+    return "-vcodec $encoder -crf $crf -preset $preset -pix_fmt $pixelFormat"
 }
 
 # Returns $true if the output file exists and has video frames
@@ -695,18 +783,23 @@ function Get-ReduceQualityCommand {
         [int]$crf,
         [string]$preset,
         [hashtable]$fps,
-        [string]$audioArgs
+        [string]$audioArgs,
+        [bool]$cpuDecode = $false,
+        [string]$codec = "hevc",
+        [hashtable]$svt,
+        [hashtable]$scale
     )
-    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename
-    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
+    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename -cpuDecode $cpuDecode
+    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter -cpuDecode $cpuDecode -scale $scale
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr") -codec $codec -svt $svt
+    $tagArgs = Get-VideoTagArgs -codec $codec
 
     if ($videoFilter) {
         $filterArgs = "-vf `"$videoFilter`""
     } else {
         $filterArgs = ""
     }
-    return "ffmpeg $inputArgs $filterArgs $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+    return "ffmpeg $inputArgs $filterArgs $encoderArgs $($fps.Args) $audioArgs $tagArgs -movflags +faststart `"$outputFilename`""
 }
 
 # Estimates the size of the lossless video stream in MB, without writing any file (-f null):
@@ -812,6 +905,8 @@ function Test-SpeedUpWithoutAudio {
 # Audio filter for the speed-up: atempo, chained so that no atempo is above 2
 # (FFmpeg documentation: "tempo greater than 2 will skip some samples rather than blend them in",
 # the fix is to daisy-chain several atempo filters), e.g. 2 = atempo=2, 3 = atempo=1.5,atempo=2, 6.5 = atempo=1.625,atempo=2,atempo=2
+# aresample=first_pts=0: audio that starts later than the video gets silence in front, because atempo speeds up the silence
+# but not a late start time (without it, sound that starts at 1 s would still start at 1 s in a 2x video, not at 0.5 s)
 function Get-AtempoFilter {
     param (
         [double]$ratio
@@ -822,7 +917,7 @@ function Get-AtempoFilter {
         $filters += "atempo=2"
         $remainingRatio = $remainingRatio / 2
     }
-    return ((@("atempo=$remainingRatio") + $filters) -join ",")
+    return ((@("aresample=first_pts=0", "atempo=$remainingRatio") + $filters) -join ",")
 }
 
 # Builds the speed-up command (used by option 3 and option 4), GPU or CPU
@@ -836,17 +931,22 @@ function Get-SpeedUpCommand {
         [int]$crf,
         [string]$preset,
         [hashtable]$fps,
-        [string]$audioArgs
+        [string]$audioArgs,
+        [bool]$cpuDecode = $false,
+        [string]$codec = "hevc",
+        [hashtable]$svt,
+        [hashtable]$scale
     )
     # setpts=PTS/ratio = new timestamps of the faster video, exact for every ratio
     # (a rounded multiplier like setpts=0.333*PTS for 3x makes the video 0.1% shorter than the audio, 1.2 s for a 1-hour input)
     $speedUpFilter = "setpts=PTS/$ratio"
     $audioFilter = Get-AtempoFilter -ratio $ratio
 
-    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename
+    $inputArgs = Get-InputArgs -useGpu $useGpu -filename $filename -cpuDecode $cpuDecode
     # The "VFR cap to N" filter goes after setpts, so it caps the frame rate of the sped-up video
-    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $fps.Filter
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr")
+    $videoFilter = Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $fps.Filter -cpuDecode $cpuDecode -scale $scale
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $crf -preset $preset -vfr ($fps.Args -eq "-fps_mode vfr") -codec $codec -svt $svt
+    $tagArgs = Get-VideoTagArgs -codec $codec
 
     if ($audioArgs -ne "-an") {
         # An output stream made by -filter_complex cannot also have -af, so the audio mix-down of $audioArgs goes after atempo
@@ -854,9 +954,9 @@ function Get-SpeedUpCommand {
             $audioFilter += ",$($matches[1])"
             $audioArgs = $audioArgs.Replace($matches[0], "")
         }
-        $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]$audioFilter[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+        $command = "ffmpeg $inputArgs -filter_complex `"[0:v]$videoFilter[v];[0:a]$audioFilter[a]`" -map `"[v]`" -map `"[a]`" $encoderArgs $($fps.Args) $audioArgs $tagArgs -movflags +faststart `"$outputFilename`""
     } else {
-        $command = "ffmpeg $inputArgs -filter:v `"$videoFilter`" $encoderArgs $($fps.Args) -an -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+        $command = "ffmpeg $inputArgs -filter:v `"$videoFilter`" $encoderArgs $($fps.Args) -an $tagArgs -movflags +faststart `"$outputFilename`""
     }
     return $command
 }
@@ -914,43 +1014,55 @@ $AUDIO_INCLUDE_CHOICES = @("With audio", "Without audio")
 # "Use mono?", "Type of audio?" and the Audio list come from the shared functions Get-MonoTexts, Get-AudioTypeTexts,
 # Get-AudioChoiceList and Get-AudioChoiceRules (the same texts and rules as the text mode)
 
-# AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1), see Get-Av1Command
-# Video quality: CRF 0 to 63 for SVT-AV1 (higher CRF = smaller file, lower quality), Good = 35 = the default CRF of SVT-AV1;
-# Crf -1 = Custom CRF (typed in the CRF box)
+# Codec: HEVC, or AV1 (Get-VideoEncoderArgs)
+$CODEC_CHOICES = @(
+    @{ Text = "HEVC (H.265)";                                       Codec = "hevc" },
+    @{ Text = "AV1 (newer: older phones and TVs may not play it)";  Codec = "av1" }
+)
+
+# Mode of the WhatsApp 180MB tab: Normal = 2-pass to 180MB; Detailed = speed up first, 2-pass only if it is over 180MB
+# Input File Size = 2-pass to the size in the Target size box
+$WHATSAPP_MODE_CHOICES = @("Normal (2-pass to 180MB)", "Detailed (choose speed up, quality and audio, then 180MB)", "Input File Size (type the target size in MB, 2-pass)")
+
+# Video quality for AV1: CRF 0 to 63 for SVT-AV1 (higher CRF = smaller file, lower quality), Good = 35 = the default CRF of
+# SVT-AV1; Crf -1 = Custom CRF (typed in the CRF box); no Lossless (only HEVC lossless is proven)
 $AV1_QUALITY_CHOICES = @(
     @{ Text = "Good (Recommended, CRF 35)"; Crf = 35 },
     @{ Text = "Normal (CRF 45)";            Crf = 45 },
     @{ Text = "Low (CRF 55)";               Crf = 55 },
     @{ Text = "Custom CRF";                 Crf = -1 }
 )
-# Preset: SVT-AV1 presets go from 0 (slowest, smallest file) to 13 (fastest);
-# the SVT-AV1 documentation recommends 4 to 6 as the balance of file size and encoding time
-$AV1_PRESET_CHOICES = @(
-    @{ Text = "Medium (default, recommended, SVT-AV1 preset 6)"; Preset = 6 },
-    @{ Text = "Slow (SVT-AV1 preset 4, takes longer)";           Preset = 4 }
-)
+# Preset texts of AV1 on the CPU (Get-SvtAv1Settings)
+$AV1_PRESET_TEXTS = @("Medium (default, recommended, SVT-AV1 preset 6)", "Slow (SVT-AV1 preset 4, takes longer)")
 # HDR: same order and modes as $HDR_CHOICES, with "AV1" in the text
 $AV1_HDR_CHOICES = @(
     @{ Text = "Keep HDR, output 10-bit AV1";                         Mode = "keep" },
     @{ Text = "Convert to SDR with tone mapping, output 8-bit AV1";  Mode = "tonemap" }
 )
 
-# Modes = the 4 options of the text mode menu, the Merge Library tab and the AV1 CPU (Beta) tab
+# Modes = the tabs. The WhatsApp tab has 2 modes (Get-SelectedMode): "WhatsApp" = 2-pass (normal, or Input File Size:
+# Test-TargetSizeSelected), "WhatsAppDetailed"
 $MODES = @{
-    Reduce   = @{ Tab = "ModeReduceTab";   Description = "HEVC at the chosen quality (CRF), or lossless." }
-    WhatsApp = @{ Tab = "ModeWhatsAppTab"; Description = "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode." }
-    SpeedUp  = @{ Tab = "ModeSpeedUpTab";  Description = "Speeds up video and audio by the ratio." }
-    AllInOne = @{ Tab = "ModeAllInOneTab"; Description = "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB." }
-    Merge    = @{ Tab = "ModeMergeTab";    Description = "Merges a library (a folder with videos, also in subfolders) into 8-bit HEVC, same as Merger.ps1." }
-    Av1      = @{ Tab = "ModeAv1Tab";      Description = "Beta: AV1 video at the chosen quality (CRF), encoded on the CPU with SVT-AV1 (libsvtav1). AV1 is newer than HEVC: older phones, TVs and players may not play it." }
+    Reduce   = @{ Tab = "ModeReduceTab" }
+    SpeedUp  = @{ Tab = "ModeSpeedUpTab" }
+    WhatsApp = @{ Tab = "ModeWhatsAppTab" }
+    Merge    = @{ Tab = "ModeMergeTab" }
+}
+$MODE_DESCRIPTIONS = @{
+    Reduce           = "HEVC or AV1 at the chosen quality (CRF), or lossless (HEVC)."
+    SpeedUp          = "Speeds up video and audio by the ratio."
+    WhatsApp         = "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode."
+    WhatsAppDetailed = "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB."
+    WhatsAppSize     = "2-pass encode to exactly the size you type in (1 MB = 1,000,000 bytes). The app calculates the video bitrate from the size, the duration and the audio. Runs on the CPU only, because only 2-pass hits the size exactly."
 }
 
 # Merge Library tab: the questions of Merger.ps1 as lists (same order; the long explanations are in the notes under the options)
+# Lossless is the last one: the list for AV1 is without it
 $MERGE_MODE_CHOICES = @(
-    @{ Text = "Reduce quality (HEVC at the chosen quality, CRF)";      Mode = "Reduce" },
+    @{ Text = "Reduce quality (at the chosen quality, CRF)";           Mode = "Reduce" },
     @{ Text = "Speed up (video, audio, subtitles and chapters)";       Mode = "SpeedUp" },
     @{ Text = "Target size (2-pass, CPU only)";                         Mode = "TargetSize" },
-    @{ Text = "Lossless (CPU only)";                                    Mode = "Lossless" }
+    @{ Text = "Lossless (CPU only, HEVC)";                              Mode = "Lossless" }
 )
 $MERGE_SUBTITLE_CHOICES = @(
     @{ Text = "No subtitles";                                           Mode = "none" },
@@ -1136,14 +1248,34 @@ function Get-MostCommonValue {
     return $mostCommon
 }
 
+# The size of a video at 1080p: the shorter side gets 1080 pixels, the other one keeps the shape (even number, the encoders need
+# it). $null if the video is not above 1080p (the shorter side has 1080 pixels or less)
+function Get-Size1080p {
+    param (
+        [int]$width,
+        [int]$height
+    )
+    $short = [math]::Min($width, $height)
+    if ($short -le 1080) {
+        return $null
+    }
+    $long = [int]([math]::Floor(([math]::Max($width, $height) * 1080 + $short) / (2 * $short)) * 2)
+    if ($width -ge $height) {
+        return @{ Width = $long; Height = 1080 }
+    }
+    return @{ Width = 1080; Height = $long }
+}
+
 # The format every part of one output file gets, from its videos:
-#   Width, Height   = the most common size (a video with another size is scaled to fit, with black bars)
+#   Width, Height   = the most common size (a video with another size is scaled to fit, with black bars); with $to1080p a size
+#                     above 1080p is made smaller to 1080p (SourceWidth, SourceHeight = the size before)
 #   FrameRate       = the most common frame rate; MixedFrameRates = $true if the videos have different frame rates
 #   SampleRate      = the audio sample rate of the videos if they all have the same one, otherwise 48000
 #   HasAudio        = $true if at least one video has audio
 function Get-MergeVideoFormat {
     param (
-        [object[]]$videoInfos
+        [object[]]$videoInfos,
+        [bool]$to1080p = $false
     )
     $size = Get-MostCommonValue -values @($videoInfos | ForEach-Object { "$($_.Width)x$($_.Height)" })
     $frameRates = @($videoInfos | ForEach-Object { $_.FrameRate } | Select-Object -Unique)
@@ -1152,9 +1284,19 @@ function Get-MergeVideoFormat {
     if ($sampleRates.Count -eq 1) {
         $sampleRate = $sampleRates[0]
     }
+    $sourceSize = @{ Width = [int]$size.Split("x")[0]; Height = [int]$size.Split("x")[1] }
+    $outputSize = $null
+    if ($to1080p) {
+        $outputSize = Get-Size1080p -width $sourceSize.Width -height $sourceSize.Height
+    }
+    if (-not $outputSize) {
+        $outputSize = $sourceSize
+    }
     return @{
-        Width           = [int]$size.Split("x")[0]
-        Height          = [int]$size.Split("x")[1]
+        Width           = $outputSize.Width
+        Height          = $outputSize.Height
+        SourceWidth     = $sourceSize.Width       # the most common size, before it is made smaller to 1080p
+        SourceHeight    = $sourceSize.Height
         FrameRate       = Get-MostCommonValue -values @($videoInfos | ForEach-Object { $_.FrameRate })
         MixedFrameRates = ($frameRates.Count -gt 1)
         SampleRate      = $sampleRate
@@ -1183,7 +1325,9 @@ function Test-MergeLosslessPossible {
         $groups = @($checks[$checkName] | Group-Object)
         if ($groups.Count -gt 1) {
             $valueTexts = $groups | ForEach-Object {
-                if ($_.Count -eq 1) { "$($_.Name) (1 video)" } else { "$($_.Name) ($($_.Count) videos)" }
+                $valueText = $_.Name
+                if (-not $valueText) { $valueText = "not stored" }
+                if ($_.Count -eq 1) { "$valueText (1 video)" } else { "$valueText ($($_.Count) videos)" }
             }
             return "the videos have different $($checkName): $($valueTexts -join ', ')"
         }
@@ -1542,25 +1686,25 @@ function Get-SubtitleFileEnding {
     return ".$label.vtt"
 }
 
-# Why a video cannot be encoded on the GPU: "" if it can. The GPU path decodes and scales nothing on the CPU, so
-# a video that needs scaling (other size than the output, rotated, non-square pixels) or a codec the Intel GPU does not
-# decode (same list as Get-UseGpu: H.264, HEVC, MPEG-2, VP9, AV1) needs the CPU.
-function Get-MergeGpuProblem {
+# Why the CPU must decode a video ("" if the GPU can do all of it): the full QSV transcode scales only a video of the most
+# common size to 1080p, it does not turn or pad the picture, and does not decode every codec (Test-GpuDecodesCodec).
+# The GPU encodes the video in both cases.
+function Get-MergeCpuDecodeReason {
     param (
         [hashtable]$videoInfo,
         [hashtable]$format
     )
-    if ($videoInfo.Width -ne $format.Width -or $videoInfo.Height -ne $format.Height) {
+    if ("$($videoInfo.Width)x$($videoInfo.Height)" -notin @("$($format.Width)x$($format.Height)", "$($format.SourceWidth)x$($format.SourceHeight)")) {
         return "$($videoInfo.Width)x$($videoInfo.Height) is scaled to $($format.Width)x$($format.Height)"
     }
     if ($videoInfo.Rotated) {
-        return "rotated video, turned upright on the CPU"
+        return "rotated video, turned upright"
     }
-    if (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
-        return "non-square pixels ($($videoInfo.PixelAspect)), made square on the CPU"
+    if ($videoInfo.PixelAspect -notin @("1:1", "0:1", "")) {
+        return "non-square pixels ($($videoInfo.PixelAspect)), made square"
     }
-    if ($videoInfo.VideoCodec -notin @("h264", "hevc", "mpeg2video", "vp9", "av1")) {
-        return "video is $($videoInfo.VideoCodec), the GPU decodes only H.264, HEVC, MPEG-2, VP9 and AV1"
+    if (-not (Test-GpuDecodesCodec -videoCodec $videoInfo.VideoCodec)) {
+        return "video is $($videoInfo.VideoCodec)"
     }
     return ""
 }
@@ -1574,17 +1718,29 @@ function Test-MergeNeedsScaling {
     return ($videoInfo.Width -ne $format.Width -or $videoInfo.Height -ne $format.Height -or $videoInfo.Rotated -or $videoInfo.PixelAspect -notin @("1:1", "0:1", ""))
 }
 
+# $true if the video gets black bars or is turned: another size than the most common one and the output, rotated, or non-square pixels
+function Test-MergeOtherSize {
+    param (
+        [hashtable]$videoInfo,
+        [hashtable]$format
+    )
+    $sizes = @("$($format.Width)x$($format.Height)", "$($format.SourceWidth)x$($format.SourceHeight)")
+    return ("$($videoInfo.Width)x$($videoInfo.Height)" -notin $sizes -or $videoInfo.Rotated -or $videoInfo.PixelAspect -notin @("1:1", "0:1", ""))
+}
+
 # Builds the ffmpeg commands of one part. Returns Kind ("Encode" with Command, or "TwoPass" with Pass1Command and Pass2Command).
 #   Video: same filters and encoder options as ReduceVideoQuality.ps1 (Get-VideoFilter, Get-VideoEncoderArgs), always 8-bit:
 #          HDR is tone mapped to SDR (except Lossless, which keeps every pixel as it is).
 #          A video with another size than the output (or rotated, or with non-square pixels) is scaled to fit and gets
 #          black bars. "Original" FPS with different frame rates in the output file: the most common frame rate (-r).
-#          useGpu: all parts of one output file use the same encoder (see Invoke-MergeGroup, "HEVC headers").
+#          useGpu: all parts of one output file use the same encoder (see Invoke-MergeGroup, "Video headers").
+#          cpuDecode: with useGpu, the CPU decodes and filters this video, the GPU encodes it (Get-MergeCpuDecodeReason).
 #          tagBt709: the output file has a tone mapped HDR video, which is tagged BT.709 (the colours of HD SDR video);
 #          the other parts get the same tags with setparams (only the tags, the pixels are not changed), so all parts
-#          have the same HEVC headers. SDR video without tags is shown as BT.709 by players anyway.
+#          have the same video headers. SDR video without tags is shown as BT.709 by players anyway.
 #   Audio: 16-bit FLAC, sample rate of the output, stereo, padded with silence (apad) up to the part duration;
 #          a video without audio gets silence (anullsrc), so the following videos stay in sync.
+#          first_pts=0: audio that starts later than its video gets silence in front; the join ignores a late start time.
 #          -frame_size 4096: the same FLAC block size in every part. The join decodes all parts with the FLAC header of the
 #          first part, which only allows blocks up to its own size (tested: without it, "blocksize 1237 > 1098" errors).
 #   -t <part duration>: every part is exactly as long as its video (the longer of its video and audio).
@@ -1598,7 +1754,8 @@ function Get-MergePartCommands {
         [string]$partFilename,
         [string]$durationText,
         [string]$statsFilename,
-        [int]$videoBitrateKbps
+        [int]$videoBitrateKbps,
+        [bool]$cpuDecode
     )
     $mode = $options.Mode
     $audioInputArgs = ""
@@ -1609,7 +1766,7 @@ function Get-MergePartCommands {
             if ($mode -eq "SpeedUp") {
                 $audioFilters += Get-AtempoFilter -ratio $options.Ratio
             }
-            $audioFilters += "aresample=$($format.SampleRate)"
+            $audioFilters += "aresample=$($format.SampleRate):first_pts=0"
             $audioFilters += "apad"
             $audioArgs = "-map 0:a:0 -af `"$($audioFilters -join ',')`" -ac 2 -sample_fmt s16 -frame_size 4096 -c:a flac"
         } else {
@@ -1627,20 +1784,41 @@ function Get-MergePartCommands {
         $speedUpFilter = "setpts=PTS/$($options.Ratio)"
     }
     $fpsArgs = $options.Fps.Args
+    $frameRate = $videoInfo.FrameRate
     if ($fpsArgs -eq "" -and $format.MixedFrameRates) {
-        $fpsArgs = "-r $($format.FrameRate)"
+        $frameRate = $format.FrameRate
+        # SVT-AV1 stops above 240 fps, and -fpsmax (Get-SvtAv1Settings) cannot be used together with -r
+        if ($options.Codec -eq "av1" -and $frameRate -match "^(\d+)/(\d+)$" -and [long]$matches[1] -gt 240 * [long]$matches[2]) {
+            $frameRate = "240/1"
+        }
+        $fpsArgs = "-r $frameRate"
+    }
+    $svt = $null
+    if ($options.Codec -eq "av1") {
+        $svt = Get-SvtAv1Settings -width $format.Width -height $format.Height -frameRate $frameRate -preset $options.Preset -fps $options.Fps -twoPass ($mode -eq "TargetSize")
     }
 
     # Scale to the output size, keeping the shape of the picture, with black bars (pad) to fill the rest
     $width = $format.Width
     $height = $format.Height
     $scaleFilter = ""
-    if (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
+    $squarePixelsFilter = ""
+    $scale = $null
+    $sourceTo1080p = $videoInfo.Width -eq $format.SourceWidth -and $videoInfo.Height -eq $format.SourceHeight -and `
+        ($format.SourceWidth -ne $width -or $format.SourceHeight -ne $height) -and $videoInfo.PixelAspect -in @("1:1", "0:1", "")
+    if ($sourceTo1080p) {
+        # The most common size made smaller to 1080p: the same shape, no black bars; on the GPU if the GPU decodes the video
+        $scale = @{ Gpu = "${width}:${height}"; Cpu = "${width}:${height}" }
+        $squarePixelsFilter = "setsar=1"
+    } elseif (Test-MergeNeedsScaling -videoInfo $videoInfo -format $format) {
         $scaleFilter = "scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1"
         if ($videoInfo.PixelAspect -notin @("1:1", "0:1", "")) {
             # Non-square pixels: first make them square (shown width = width x pixel aspect)
             $scaleFilter = "scale=trunc(iw*sar/2)*2:ih,setsar=1,$scaleFilter"
         }
+    } elseif ($videoInfo.PixelAspect -ne "1:1") {
+        # Pixel shape not stored in the video: players show square pixels. Written, so all parts have the same video headers
+        $squarePixelsFilter = "setsar=1"
     }
     $tagFilter = ""
     if ($tagBt709) {
@@ -1648,7 +1826,12 @@ function Get-MergePartCommands {
     }
 
     $mapArgs = "-map 0:$($videoInfo.VideoStreamIndex)"
-    $endArgs = "-t $durationText -map_metadata -1 -map_chapters -1 -tag:v hvc1 `"$partFilename`""
+    $endArgs = "-t $durationText -map_metadata -1 -map_chapters -1 $(Get-VideoTagArgs -codec $options.Codec) `"$partFilename`""
+    # The join needs the same time base in every part, but ffmpeg picks it from the frame rate (30 fps: 15360, 25 fps: 12800),
+    # and a part with another one plays at the wrong speed. 120000 is exact for 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps
+    if ($format.MixedFrameRates -and $fpsArgs -notmatch "^-r ") {
+        $endArgs = "-video_track_timescale 120000 $endArgs"
+    }
     $vfr = ($options.Fps.Args -eq "-fps_mode vfr")
 
     if ($mode -eq "Lossless") {
@@ -1660,21 +1843,29 @@ function Get-MergePartCommands {
         return @{ Kind = "Encode"; Command = $command }
     }
 
-    $filters = @($scaleFilter, (Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $options.Fps.Filter), $tagFilter) | Where-Object { $_ }
+    $filters = @($scaleFilter, (Get-VideoFilter -useGpu $useGpu -hdrMode $hdrMode -speedUpFilter $speedUpFilter -fpsFilter $options.Fps.Filter -cpuDecode $cpuDecode -scale $scale), $squarePixelsFilter, $tagFilter) | Where-Object { $_ }
     $filterArgs = ""
     if ($filters) {
         $filterArgs = "-filter:v `"$($filters -join ',')`""
     }
 
     if ($mode -eq "TargetSize") {
-        # Same as the 2-pass of ReduceVideoQuality.ps1, with the x265 statistics file of this part (in the parts folder)
-        $pass1Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $mapArgs $filterArgs -c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p $fpsArgs -x265-params pass=1:stats=$statsFilename -an -t $durationText -f null NUL"
-        $pass2Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $audioInputArgs $mapArgs $filterArgs -c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p $fpsArgs -x265-params pass=2:stats=$statsFilename $audioArgs $endArgs"
+        # Same as the 2-pass of ReduceVideoQuality.ps1, with the statistics file of this part (in the parts folder);
+        # SVT-AV1 uses ffmpeg's -pass, which writes "<statistics file>-0.log"
+        if ($options.Codec -eq "av1") {
+            $encoderArgs = "-c:v libsvtav1 -b:v ${videoBitrateKbps}k -preset $($svt.Preset) -pix_fmt yuv420p -svtav1-params $($svt.Params) $($svt.FpsArgs)"
+            $passArgs = "-passlogfile $statsFilename -pass {0}"
+        } else {
+            $encoderArgs = "-c:v libx265 -b:v ${videoBitrateKbps}k -preset $($options.Preset) -pix_fmt yuv420p"
+            $passArgs = "-x265-params pass={0}:stats=$statsFilename"
+        }
+        $pass1Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $mapArgs $filterArgs $encoderArgs $fpsArgs $($passArgs -f 1) -an -t $durationText -f null NUL"
+        $pass2Command = "ffmpeg -y -i `"$($videoInfo.Path)`" $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $($passArgs -f 2) $audioArgs $endArgs"
         return @{ Kind = "TwoPass"; Pass1Command = $pass1Command; Pass2Command = $pass2Command }
     }
 
-    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $options.Crf -preset $options.Preset -vfr $vfr
-    $command = "ffmpeg -y $(Get-InputArgs -useGpu $useGpu -filename $videoInfo.Path) $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $audioArgs $endArgs"
+    $encoderArgs = Get-VideoEncoderArgs -useGpu $useGpu -hdrMode $hdrMode -crf $options.Crf -preset $options.Preset -vfr $vfr -codec $options.Codec -svt $svt
+    $command = "ffmpeg -y $(Get-InputArgs -useGpu $useGpu -filename $videoInfo.Path -cpuDecode $cpuDecode) $audioInputArgs $mapArgs $filterArgs $encoderArgs $fpsArgs $audioArgs $endArgs"
     return @{ Kind = "Encode"; Command = $command }
 }
 
@@ -1691,7 +1882,7 @@ function Set-MergePartCommands {
     foreach ($part in $plan.Parts) {
         $commands = Get-MergePartCommands -videoInfo $part.Info -format $plan.Format -options $options -useGpu $useGpu `
             -tagBt709 $plan.TagBt709 -partFilename $part.TempPath -durationText $part.DurationText `
-            -statsFilename $part.StatsFilename -videoBitrateKbps $plan.VideoBitrateKbps
+            -statsFilename $part.StatsFilename -videoBitrateKbps $plan.VideoBitrateKbps -cpuDecode $part.CpuDecode
         $part.Commands = $commands
         $part.Key = "$($part.Info.Path)|$($part.Info.SizeBytes)|$($part.Info.LastWriteTicks)`n$($commands.Command)`n$($commands.Pass1Command)`n$($commands.Pass2Command)"
     }
@@ -1700,7 +1891,7 @@ function Set-MergePartCommands {
 # Builds everything a merge needs before ffmpeg runs: for every output file its parts with times and commands.
 #   options: Mode ("Reduce", "SpeedUp", "TargetSize", "Lossless"), Crf, Preset, Fps (@{ Args; Filter }), Ratio,
 #            WithAudio, AudioArgs (ffmpeg audio options of the join), AudioKbps, TargetMB, SubtitleMode ("none", "embed", "separate", "both"),
-#            UseGpu ($true if the Intel GPU may be used)
+#            UseGpu ($true if the Intel GPU may be used), Codec ("av1", else HEVC; Lossless is HEVC only)
 #   Part duration = video duration / speed-up ratio, rounded down to microseconds; part start = sum of the durations before it.
 #   Rounded down: a frame exactly at the end of a part belongs to the next part. Rounded up, -t would keep it (tested:
 #   4.0 s at 1.5x = 2.6666... s, as 2.666667 the frame at 80/30 s was kept and had the same time as the next part's first frame).
@@ -1723,7 +1914,7 @@ function Get-MergePlan {
     $plans = @()
     foreach ($group in $groups) {
         $infos = @($group.Videos | ForEach-Object { $videoInfos[$_] })
-        $format = Get-MergeVideoFormat -videoInfos $infos
+        $format = Get-MergeVideoFormat -videoInfos $infos -to1080p ([bool]$options.To1080p)
         $partsFolder = Join-Path $outputFolder "$($group.Name).parts"
         $folderVideoNames = Get-FolderVideoNames -videoFiles $group.Videos
         $parts = @()
@@ -1744,6 +1935,7 @@ function Get-MergePlan {
                 TempPath        = Join-Path $partsFolder "$partName.tmp.mp4"
                 KeyPath         = Join-Path $partsFolder "$partName.key.txt"
                 StatsFilename   = "$partName.log"
+                CpuDecode       = $false
                 Subtitles       = Get-SubtitleSources -videoInfo $info -folderVideoNames $folderVideoNames[(Split-Path $info.Path -Parent)]
             }
             $offset += $duration
@@ -1757,8 +1949,9 @@ function Get-MergePlan {
             TotalSeconds   = $offset
             SubtitleLabels = @(Get-MergeSubtitleLabels -parts $parts)
             VideoBitrateKbps = 0
+            BitrateText    = ""
             UseGpu         = $false
-            CpuReason      = ""
+            CpuDecodeText  = ""                   # the videos the CPU decodes and scales for the GPU, with the reasons
             TagBt709       = $false
             Error          = ""
         }
@@ -1771,22 +1964,29 @@ function Get-MergePlan {
                 $audioKbps = $options.AudioKbps
                 $plan.VideoBitrateKbps = $plan.VideoBitrateKbps - $audioKbps
             }
+            if ($options.Codec -eq "av1" -and $plan.VideoBitrateKbps -gt 100000) {
+                $plan.BitrateText = "SVT-AV1 takes at most 100000 kbit/s (the size math gives $($plan.VideoBitrateKbps)k), so the output is smaller than $($options.TargetMB) MB."
+                $plan.VideoBitrateKbps = 100000
+            }
             if ($plan.VideoBitrateKbps -le 0) {
                 $minimumMB = [math]::Ceiling(($audioKbps + 1) * $offset / 8000)
                 $plan.Error = "$($group.Name): $($options.TargetMB) MB is too small for $([TimeSpan]::FromSeconds([double]$offset).ToString('h\:mm\:ss')) of video (the audio alone needs $audioKbps kbit/s), at least $minimumMB MB."
             }
         }
 
-        # Encoder: the GPU only if every video of this output file can use it (see Invoke-MergeGroup, "HEVC headers")
+        # Encoder: the GPU for every part of the file (see Invoke-MergeGroup, "Video headers"); the CPU decodes some videos for it
         $useGpu = $options.UseGpu -and ($options.Mode -in @("Reduce", "SpeedUp"))
         if ($useGpu) {
-            $gpuProblems = @($parts | ForEach-Object {
-                $problem = Get-MergeGpuProblem -videoInfo $_.Info -format $format
-                if ($problem) { "$($_.Title): $problem" }
-            })
-            if ($gpuProblems.Count -gt 0) {
-                $useGpu = $false
-                $plan.CpuReason = "encoded on the CPU, because all parts of one file must come from the same encoder and these videos need the CPU: $($gpuProblems -join '; ')"
+            $cpuDecodeTexts = @()
+            foreach ($part in $parts) {
+                $reason = Get-MergeCpuDecodeReason -videoInfo $part.Info -format $format
+                $part.CpuDecode = [bool]$reason
+                if ($reason) {
+                    $cpuDecodeTexts += "$($part.Title): $reason"
+                }
+            }
+            if ($cpuDecodeTexts.Count -gt 0) {
+                $plan.CpuDecodeText = "Decoded and scaled on the CPU, encoded on the GPU: $($cpuDecodeTexts -join '; ')"
             }
         }
         $plan.TagBt709 = ($options.Mode -ne "Lossless") -and [bool]($infos | Where-Object { $_.HdrType })
@@ -1796,17 +1996,24 @@ function Get-MergePlan {
     return ,$plans
 }
 
-# The HEVC headers (parameter sets VPS, SPS, PPS) of the video of an MP4 file, as hex text.
+# The video headers of an MP4 file as hex text. HEVC: the parameter sets VPS, SPS and PPS.
 # They are in the hvcC box of the file, which ffprobe shows as "extradata" (a hex dump, "00000000: 0101 6000 ...").
 # hvcC: 22 bytes of general values, byte 22 = number of arrays; each array: NAL type (low 6 bits), number of NAL units
 # (2 bytes), then each NAL unit: length (2 bytes) and its bytes. Types 32, 33, 34 = VPS, SPS, PPS. Other NAL units
 # in hvcC (SEI messages, e.g. the x265 version text) do not change how the video decodes, they are not compared.
-function Get-HevcParameterSets {
+# AV1 (the av1C box starts with byte 0x81, hvcC with 0x01): "av1" and the fields of the sequence header without the level,
+# which may differ (it depends on the frame rate of the part): every keyframe has its own sequence header (AV1 specification
+# 7.5), so a decoder reads the level of each part.
+function Get-VideoHeaders {
     param (
         [string]$filename
     )
     $dump = ffprobe -v error -select_streams v:0 -show_entries stream=extradata -show_data -of default "$filename" | Out-String
     $hex = (([regex]::Matches($dump, "(?m)^[0-9a-f]{8}: ((?:[0-9a-f]{2,4} )+)") | ForEach-Object { $_.Groups[1].Value }) -join "").Replace(" ", "")
+    if ($hex.StartsWith("81")) {
+        $fields = Get-VideoHeaderFields -filename $filename
+        return "av1 " + (($fields.Keys | Where-Object { $_ -notmatch "^(obu_size|trailing_.*)$" } | ForEach-Object { "$_=$($fields[$_])" }) -join " ")
+    }
     if ($hex.Length -lt 46) {
         return ""
     }
@@ -1832,7 +2039,7 @@ function Get-HevcParameterSets {
 # The command that joins the parts into the output file
 #   -f concat with the list file: the parts one after the other, each starting exactly at the sum of the durations before it
 #   input 1 = chapters file, inputs 2, 3 ... = merged subtitles (embedded as mov_text, the only text subtitle format of MP4)
-#   -c:v copy (the parts are already HEVC), audio encoded once (options.AudioArgs: AAC or Opus, mono or stereo)
+#   -c:v copy (the parts are already HEVC or AV1), audio encoded once (options.AudioArgs: AAC or Opus, mono or stereo)
 #   -map_metadata 1: file metadata from the chapters file, which has none (-map_metadata -1 would also drop the chapter titles)
 #   -movie_timescale 1000: the chapter track of the MP4 uses the movie timescale. FFmpeg 9 chooses it from the other tracks,
 #   e.g. 48,000,000 per second, and a chapter longer than 2^31 of these units (here 44 s) does not fit: the chapter track
@@ -1866,7 +2073,7 @@ function Get-MergeJoinCommand {
     if ($subtitleFiles.Count -gt 0) {
         $subtitleArgs = "-c:s mov_text$subtitleArgs"
     }
-    return "ffmpeg $inputArgs $mapArgs -map_metadata 1 -map_chapters 1 $codecArgs $subtitleArgs -metadata title=`"$($plan.Name)`" -tag:v hvc1 -movie_timescale 1000 -movflags +faststart `"$outputFilename`""
+    return "ffmpeg $inputArgs $mapArgs -map_metadata 1 -map_chapters 1 $codecArgs $subtitleArgs -metadata title=`"$($plan.Name)`" $(Get-VideoTagArgs -codec $options.Codec) -movie_timescale 1000 -movflags +faststart `"$outputFilename`""
 }
 
 # Deletes the files the merge made in the parts folder, then the folder if it is empty (other files are never deleted)
@@ -2119,13 +2326,17 @@ function Invoke-MergeGroup {
     $partCount = $plan.Parts.Count
 
     # 1. Parts
-    $encoderText = "CPU (libx265)"
+    $cpuEncoder = Get-VideoEncoderName -useGpu $false -codec $options.Codec
+    $encoderText = "CPU ($cpuEncoder)"
     if ($plan.UseGpu) {
-        $encoderText = "GPU (hevc_qsv)"
+        $encoderText = "GPU ($(Get-VideoEncoderName -useGpu $true -codec $options.Codec))"
     }
     Write-MergeLog "$($plan.Name).mp4: $(Format-VideoCount -count $partCount), encoder $encoderText"
-    if ($plan.CpuReason) {
-        Write-MergeLog "    $($plan.CpuReason)"
+    if ($plan.CpuDecodeText) {
+        Write-MergeLog "    $($plan.CpuDecodeText)"
+    }
+    if ($plan.BitrateText) {
+        Write-MergeLog "    $($plan.BitrateText)"
     }
     $partIndex = 0
     while ($partIndex -lt $partCount) {
@@ -2158,10 +2369,10 @@ function Invoke-MergeGroup {
         Start-MergeWork -progress $progress -kind "Part"
         $commands = $part.Commands
         if ($commands.Kind -eq "TwoPass") {
-            $exitCode = Invoke-MergeFfmpeg -command $commands.Pass1Command -stepText "$stepText, pass 1 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+            $exitCode = Invoke-MergeFfmpeg -command $commands.Pass1Command -stepText "$stepText, pass 1 of 2, CPU ($cpuEncoder)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
             if ($exitCode -eq 0 -and -not (Test-MergeCancelled)) {
                 $progress.RunningOffset = [double]$part.DurationSeconds
-                $exitCode = Invoke-MergeFfmpeg -command $commands.Pass2Command -stepText "$stepText, pass 2 of 2, CPU (libx265)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
+                $exitCode = Invoke-MergeFfmpeg -command $commands.Pass2Command -stepText "$stepText, pass 2 of 2, CPU ($cpuEncoder)" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
             }
             foreach ($statsFile in (Get-ChildItem -LiteralPath $partsFolder -File -Filter "$($part.StatsFilename)*")) {
                 Remove-Item -LiteralPath $statsFile.FullName -Force
@@ -2170,8 +2381,9 @@ function Invoke-MergeGroup {
             $exitCode = Invoke-MergeFfmpeg -command $commands.Command -stepText "$stepText, $encoderText" -totalSeconds $part.DurationSeconds -workingDirectory $partsFolder
         }
 
-        # GPU failed: all parts of one file must come from the same encoder, so the whole file is made on the CPU
-        # (parts made on the GPU before have another key now, so they are made again)
+        # Full QSV transcode failed: this part again, the CPU decodes and the GPU encodes. If that fails too: all parts of one
+        # file must come from the same encoder, so the whole file is made on the CPU (parts made on the GPU before have
+        # another key now, so they are made again)
         if ($plan.UseGpu -and -not (Test-MergeCancelled)) {
             $gpuError = ""
             if ($exitCode -ne 0) {
@@ -2179,8 +2391,15 @@ function Invoke-MergeGroup {
             } elseif (-not (Test-OutputHasVideo -outputFilename $part.TempPath)) {
                 $gpuError = "GPU encode wrote no video frames"
             }
+            if ($gpuError -and -not $part.CpuDecode) {
+                Write-MergeLog "$gpuError, trying again: the CPU decodes, the GPU encodes."
+                $part.CpuDecode = $true
+                Set-MergePartCommands -plan $plan -options $options -useGpu $true
+                $progress.RunningKind = ""
+                continue
+            }
             if ($gpuError) {
-                Write-MergeLog "$gpuError, switching to full software transcode (libx265) for all parts of this file (all parts of one file must come from the same encoder)."
+                Write-MergeLog "$gpuError, switching to full software transcode ($cpuEncoder) for all parts of this file (all parts of one file must come from the same encoder)."
                 if (Test-Path -LiteralPath $part.TempPath) {
                     Remove-Item -LiteralPath $part.TempPath -Force
                 }
@@ -2192,7 +2411,7 @@ function Invoke-MergeGroup {
                 $progress.PartWorkDone = 0.0
                 $progress.PartTime = 0.0
                 $progress.RunningKind = ""
-                $encoderText = "CPU (libx265)"
+                $encoderText = "CPU ($cpuEncoder)"
                 $partIndex = 0
                 continue
             }
@@ -2214,29 +2433,29 @@ function Invoke-MergeGroup {
         $partIndex++
     }
 
-    # 2. HEVC headers: the join copies the video of the parts, and an MP4 file has one set of HEVC headers (VPS, SPS, PPS),
-    #    the one of the first part. A part with other headers would not decode (tested: GPU and CPU parts mixed in one
-    #    file give a broken picture from the first CPU part on). So all parts must have the headers of the first part.
+    # 2. Video headers: the join copies the video of the parts, and an MP4 file has one set of video headers (HEVC: VPS, SPS,
+    #    PPS; AV1: the sequence header), the one of the first part. A part with other headers would not decode (tested: GPU and
+    #    CPU parts mixed in one file give a broken picture from the first CPU part on). So all parts must have the headers of the first part.
     #    Repaired automatically: other colour fields (sources with and without colour tags) are rewritten without
     #    encoding again; parts of an earlier run with other headers (FFmpeg or GPU driver update) are made again once.
     $differentParts = @(Get-MergePartsWithOtherHeaders -parts $plan.Parts)
     if ($differentParts.Count -gt 0) {
         $differentCount = $differentParts.Count
-        Write-MergeLog "HEVC headers: $(Format-VideoCount -count $differentCount) with other headers than part 1, writing the colour fields of part 1 into them (no new encode)..."
+        Write-MergeLog "Video headers: $(Format-VideoCount -count $differentCount) with other headers than part 1, writing the colour and frame rate fields of part 1 into them (no new encode)..."
         $differentParts = @(Repair-MergePartColourFields -parts $plan.Parts -differentParts $differentParts)
         if (Test-MergeCancelled) {
             return @{ Status = "Cancelled"; Message = "Cancelled. The finished parts are kept in $partsFolder (run the same merge again to continue)." }
         }
         if ($differentParts.Count -eq 0) {
-            Write-MergeLog "HEVC headers: all $differentCount made equal to part 1 (only the colour fields differed)."
+            Write-MergeLog "Video headers: all $differentCount made equal to part 1 (only colour, frame rate or level fields differed)."
         } else {
-            Write-MergeLog "HEVC headers: $($differentCount - $differentParts.Count) of $differentCount made equal to part 1; the other $($differentParts.Count) differ in more than the colour fields."
+            Write-MergeLog "Video headers: $($differentCount - $differentParts.Count) of $differentCount made equal to part 1; the other $($differentParts.Count) differ in other fields too."
         }
     }
     if ($differentParts.Count -gt 0 -and -not $headersRedone) {
         $staleParts = @(Get-MergeStaleParts -parts $plan.Parts)
         if ($staleParts.Count -gt 0) {
-            Write-MergeLog "HEVC headers: parts made in an earlier run have other headers than the parts made now (FFmpeg or GPU driver changed), making them again: $(Format-VideoCount -count $staleParts.Count)."
+            Write-MergeLog "Video headers: parts made in an earlier run have other headers than the parts made now (FFmpeg or GPU driver changed), making them again: $(Format-VideoCount -count $staleParts.Count)."
             foreach ($part in $staleParts) {
                 foreach ($oldFile in @($part.PartPath, $part.KeyPath)) {
                     if (Test-Path -LiteralPath $oldFile) {
@@ -2250,7 +2469,7 @@ function Invoke-MergeGroup {
     }
     if ($differentParts.Count -gt 0) {
         $part = $differentParts[0]
-        return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other HEVC headers than part 1 that could not be made equal automatically, joining them would give a broken video. Delete the folder $partsFolder and run the merge again." }
+        return @{ Status = "Failed"; Message = "Failed: part $($part.Number) ($($part.Title)) has other video headers than part 1 that could not be made equal automatically, joining them would give a broken video. Delete the folder $partsFolder and run the merge again." }
     }
 
     # 3. Subtitles: each label becomes one merged WebVTT file; other formats are converted to WebVTT first (ffmpeg)
@@ -2338,44 +2557,47 @@ function Invoke-MergeGroup {
     return @{ Status = "Done"; Message = "Done: $outputFilename"; OutputFilename = $outputFilename; SubtitleFilenames = $subtitleFilenames }
 }
 
-# The parts whose HEVC headers (Get-HevcParameterSets) differ from those of the first part.
+# The parts whose video headers (Get-VideoHeaders) differ from those of the first part.
 function Get-MergePartsWithOtherHeaders {
     param (
         [object[]]$parts
     )
-    $firstHeaders = Get-HevcParameterSets -filename $parts[0].PartPath
-    return @($parts | Where-Object { (Get-HevcParameterSets -filename $_.PartPath) -ne $firstHeaders })
+    $firstHeaders = Get-VideoHeaders -filename $parts[0].PartPath
+    return @($parts | Where-Object { (Get-VideoHeaders -filename $_.PartPath) -ne $firstHeaders })
 }
 
-# The colour fields of the HEVC headers of an MP4 file (VUI of the SPS, H.265 section E.2.1), as a hashtable name = value.
+# The fields of the video headers of an MP4 file (HEVC: VPS, SPS, PPS; AV1: sequence header), as name = value.
 # Read with the ffmpeg bitstream filter trace_headers (ffmpeg-bitstream-filters documentation), which prints every header
 # field as "[trace_headers @ ...] <bit position> <name> <bits> = <value>"; the headers of the file come before the first
-# "Packet:" line. A field the headers do not have is not in the result (H.265 writes video_format and
-# video_full_range_flag only with video_signal_type_present_flag, the three colours only with colour_description_present_flag).
-function Get-HevcColourFields {
+# "Packet:" line. Every name once, its first value; names with an index are left out, e.g. "seq_level_idx[0]" (the AV1 level).
+# A field the headers do not have is not in the result (H.265 writes video_format and video_full_range_flag only with
+# video_signal_type_present_flag, the three colours only with colour_description_present_flag). HEVC has the chroma position
+# twice (top and bottom field, the same here), hevc_metadata sets both with one option, so it is one field here too.
+function Get-VideoHeaderFields {
     param (
         [string]$filename
     )
-    $names = @("video_format", "video_full_range_flag", "colour_primaries", "transfer_characteristics", "matrix_coefficients")
-    $fields = @{}
+    $fields = [ordered]@{}
     foreach ($line in (ffmpeg -hide_banner -v info -i "$filename" -map 0:v:0 -c copy -bsf:v trace_headers -frames:v 1 -f null - 2>&1)) {
         $text = "$line"
         if ($text -match '^\[trace_headers @ [^\]]+\] Packet:') {
             break
         }
         if ($text -match '^\[trace_headers @ [^\]]+\] +\d+ +(\w+) +[01]+ = (\d+)$') {
-            if (($names -contains $Matches[1]) -and -not $fields.ContainsKey($Matches[1])) {
-                $fields[$Matches[1]] = [int]$Matches[2]
+            $value = [long]$Matches[2]
+            $name = $Matches[1] -replace "_top_field$", ""
+            if (-not $fields.Contains($name)) {
+                $fields[$name] = $value
             }
         }
     }
     return $fields
 }
 
-# Writes the part again with other colour fields in its HEVC headers: stream copy with the bitstream filter hevc_metadata
+# Writes the part again with other colour fields in its video headers: stream copy with hevc_metadata or av1_metadata
 # (ffmpeg-bitstream-filters documentation), so every frame and the audio stay exactly as they are, only the header fields change.
-# The new file replaces the part only if ffmpeg succeeded and, when $mustMatch is given, its HEVC headers are then equal to
-# $mustMatch (Get-HevcParameterSets text); otherwise the part stays as it was. Returns $true if the part was replaced.
+# The new file replaces the part only if ffmpeg succeeded and, when $mustMatch is given, its video headers are then equal to
+# $mustMatch (Get-VideoHeaders text); otherwise the part stays as it was. Returns $true if the part was replaced.
 function Set-MergePartColourFields {
     param (
         [hashtable]$part,
@@ -2383,10 +2605,14 @@ function Set-MergePartColourFields {
         [string]$mustMatch
     )
     $tempPath = $part.PartPath -replace '\.mp4$', '.headers.mp4'
-    ffmpeg -hide_banner -v error -y -i "$($part.PartPath)" -map 0 -c copy -bsf:v $bitstreamFilter -map_metadata -1 -tag:v hvc1 "$tempPath"
+    $tagArgs = @()
+    if ($bitstreamFilter.StartsWith("hevc")) {
+        $tagArgs = @("-tag:v", "hvc1")
+    }
+    ffmpeg -hide_banner -v error -y -i "$($part.PartPath)" -map 0 -c copy -bsf:v $bitstreamFilter -map_metadata -1 $tagArgs "$tempPath"
     $replaced = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $tempPath)
     if ($replaced -and $mustMatch) {
-        $replaced = ((Get-HevcParameterSets -filename $tempPath) -eq $mustMatch)
+        $replaced = ((Get-VideoHeaders -filename $tempPath) -eq $mustMatch)
     }
     if ($replaced) {
         Move-Item -LiteralPath $tempPath -Destination $part.PartPath -Force
@@ -2396,7 +2622,7 @@ function Set-MergePartColourFields {
     return $replaced
 }
 
-# Makes the colour fields of the HEVC headers of the parts equal to those of part 1, without encoding again
+# Makes the colour fields of the video headers of the parts equal to those of part 1, without encoding again
 # (a few seconds a part). Returns the parts that still have other headers than part 1 afterwards.
 # Why: libx265 and hevc_qsv copy the colour tags of the source into the headers. A source with tags (e.g. "tv, bt709")
 # gives a part with a colour description, a source without tags gives a part without one, and the join needs the same
@@ -2404,41 +2630,77 @@ function Set-MergePartColourFields {
 # (GPU, hevc_qsv); the only difference was colour_description_present_flag 0 instead of 1 with colours 1 (BT.709).
 # The colour fields do not change how a picture decodes, and the joined file shows every part with the headers of part 1
 # anyway, so the viewer sees the same video as with a successful join.
-# A field part 1 does not have gets its H.265 default (section E.3.1: video_format 5, video_full_range_flag 0, colours
-# 2 = unspecified), which means the same as not having it. Then part 1 is written again with it, and all other parts too
-# (the parts that had the same headers as part 1 have no such field either).
+# The chroma position too: an encoder writes it only if the source has it (e.g. not for VP8 in WebM).
+# A field part 1 does not have gets its default (H.265 section E.3.1: video_format 5, video_full_range_flag 0, colours
+# 2 = unspecified, chroma position 0; AV1: colours 2, color_range 0, chroma_sample_position 0), which means the same as not
+# having it. Then part 1 is written again with it, and all other parts too (the parts that had the same headers as part 1
+# have no such field either).
+# HEVC also has the frame rate and the level (it depends on the frame rate) in the headers. FPS "VFR" keeps the frame rate of
+# every video, so they can differ: the frame rate of part 1 (players use the frame times of the MP4 file, not this value) and
+# the highest level of all parts are written.
 # differentParts: the parts with other headers than part 1 (Get-MergePartsWithOtherHeaders)
 function Repair-MergePartColourFields {
     param (
         [object[]]$parts,
         [object[]]$differentParts
     )
-    $defaults = [ordered]@{ video_format = 5; video_full_range_flag = 0; colour_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2 }
-    $firstFields = Get-HevcColourFields -filename $parts[0].PartPath
+    $filterName = "hevc_metadata"
+    $defaults = [ordered]@{ video_format = 5; video_full_range_flag = 0; colour_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2; chroma_sample_loc_type = 0 }
+    $isAv1 = (Get-VideoHeaders -filename $parts[0].PartPath).StartsWith("av1")
+    if ($isAv1) {
+        $filterName = "av1_metadata"
+        $defaults = [ordered]@{ color_primaries = 2; transfer_characteristics = 2; matrix_coefficients = 2; color_range = 0; chroma_sample_position = 0 }
+    }
+    $firstFields = Get-VideoHeaderFields -filename $parts[0].PartPath
     $settings = @()
     foreach ($name in $defaults.Keys) {
         $value = $defaults[$name]
-        if ($firstFields.ContainsKey($name)) {
+        if ($firstFields.Contains($name)) {
             $value = $firstFields[$name]
         }
         $settings += "$name=$value"
     }
-    $bitstreamFilter = "hevc_metadata=" + ($settings -join ":")
+    $rewriteAll = @($defaults.Keys | Where-Object { -not $firstFields.Contains($_) }).Count -gt 0
+    if (-not $isAv1) {
+        $rate = "$($firstFields["vui_time_scale"])/$($firstFields["vui_num_units_in_tick"])"
+        $otherRate = $false
+        $level = $firstFields["general_level_idc"]
+        foreach ($part in $differentParts) {
+            $partFields = Get-VideoHeaderFields -filename $part.PartPath
+            $partLevel = $partFields["general_level_idc"]
+            if ($partLevel -gt $level) {
+                $level = $partLevel
+                $rewriteAll = $true
+            }
+            if ("$($partFields["vui_time_scale"])/$($partFields["vui_num_units_in_tick"])" -ne $rate) {
+                $otherRate = $true
+            }
+        }
+        # tick_rate also writes the frame rate into the VPS, where libx265 has none, so part 1 needs it too
+        if ($otherRate -and $rate -ne "/") {
+            $settings += "tick_rate=$rate"
+            $rewriteAll = $true
+        }
+        if ($level) {
+            $settings += "level=$level"
+        }
+    }
+    $bitstreamFilter = "$filterName=" + ($settings -join ":")
 
     $partsToWrite = $differentParts
-    if ($firstFields.Count -lt $defaults.Count) {
+    if ($rewriteAll) {
         if (-not (Set-MergePartColourFields -part $parts[0] -bitstreamFilter $bitstreamFilter -mustMatch "")) {
             return $differentParts
         }
         $partsToWrite = $parts[1..($parts.Count - 1)]
     }
-    $firstHeaders = Get-HevcParameterSets -filename $parts[0].PartPath
+    $firstHeaders = Get-VideoHeaders -filename $parts[0].PartPath
     $stillDifferent = @()
     foreach ($part in $partsToWrite) {
         if (Test-MergeCancelled) {
             break
         }
-        if ((Get-HevcParameterSets -filename $part.PartPath) -eq $firstHeaders) {
+        if ((Get-VideoHeaders -filename $part.PartPath) -eq $firstHeaders) {
             continue
         }
         if (-not (Set-MergePartColourFields -part $part -bitstreamFilter $bitstreamFilter -mustMatch $firstHeaders)) {
@@ -2448,7 +2710,7 @@ function Repair-MergePartColourFields {
     return $stillDifferent
 }
 
-# Parts made in an earlier run whose HEVC headers differ from those of the first part made in this run.
+# Parts made in an earlier run whose video headers differ from those of the first part made in this run.
 # Why: an FFmpeg or GPU driver update between two runs can change the headers the encoder writes; a part made again in
 # this run gets the headers of the current encoder. Empty if no part was made in this run (then nothing tells which
 # headers are the current ones).
@@ -2460,43 +2722,47 @@ function Get-MergeStaleParts {
     if ($newParts.Count -eq 0) {
         return @()
     }
-    $currentHeaders = Get-HevcParameterSets -filename $newParts[0].PartPath
-    return @($parts | Where-Object { (-not $_.MadeInThisRun) -and ((Get-HevcParameterSets -filename $_.PartPath) -ne $currentHeaders) })
+    $currentHeaders = Get-VideoHeaders -filename $newParts[0].PartPath
+    return @($parts | Where-Object { (-not $_.MadeInThisRun) -and ((Get-VideoHeaders -filename $_.PartPath) -ne $currentHeaders) })
 }
 #endregion
 
 
-#region ===== AV1 CPU (Beta) tab =====
+#region ===== 2-pass to 180MB =====
 
-# Builds the ffmpeg command of the AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1), on the CPU only.
-# The filters (tone mapping, VFR) come from Get-VideoFilter, as for the CPU encode of Reduce quality; FPS and audio options are the same.
-# Encoder options, from the FFmpeg AV1 encoding guide (https://trac.ffmpeg.org/wiki/Encode/AV1) and the SVT-AV1 documentation:
-#   -crf N     = quality, 0 to 63 (SVT-AV1 default 35), higher = smaller file, lower quality
-#   -preset N  = 0 (slowest, smallest file) to 13 (fastest)
-#   -pix_fmt   = yuv420p (8-bit), or yuv420p10le (10-bit) when HDR is kept (Get-CpuPixelFormat)
-#   tune=0     = tuned for visual quality (sharper picture); the default tune=1 is tuned for the PSNR measure
-#   keyint=5s  = a keyframe every 5 seconds, whatever the frame rate. The SVT-AV1 default of 2-3 seconds is "quite short for
-#                most use cases" (FFmpeg guide). Players jump to keyframes when seeking; fewer keyframes = smaller file.
-#   No -tag:v: ffmpeg writes AV1 into MP4 with its standard tag "av01".
-# Tested with ffmpeg 9.1 (SVT-AV1 4.3.0): HDR10 and HLG kept as HDR keep their colour tags, mastering display and
-# content light level metadata; "VFR cap to 30" (Screen recording) gave the same frame timestamps as libx265.
-function Get-Av1Command {
+# The two commands of a 2-pass encode on the CPU: HEVC (libx265) or AV1 (SVT-AV1, svt = Get-SvtAv1Settings with -twoPass)
+#   Pass 1 writes no video file, only the statistics (into the working directory)
+#   Note: "" or a text for the log. SVT-AV1 takes at most 100000 kbit/s, more than a video of 15 s or longer gets here
+function Get-TwoPassCommands {
     param (
         [string]$filename,
         [string]$outputFilename,
-        [string]$hdrMode,
-        [int]$crf,
-        [int]$preset,
-        [hashtable]$fps,
+        [string]$codec,
+        [hashtable]$svt,
+        [long]$videoBitrate,
+        [string]$sizeText = "180MB",
+        [string]$preset,
+        [string]$pixelFormat,
+        [string]$filterAndFpsArgs,
         [string]$audioArgs
     )
-    $videoFilter = Get-VideoFilter -useGpu $false -hdrMode $hdrMode -speedUpFilter "" -fpsFilter $fps.Filter
-    $filterArgs = ""
-    if ($videoFilter) {
-        $filterArgs = "-vf `"$videoFilter`""
+    $note = ""
+    if ($codec -eq "av1") {
+        if ($videoBitrate -gt 100000) {
+            $note = "SVT-AV1 takes at most 100000 kbit/s (the $sizeText math gives ${videoBitrate}k), so the output is smaller than $sizeText."
+            $videoBitrate = 100000
+        }
+        $encoderArgs = "-c:v libsvtav1 -b:v ${videoBitrate}k -preset $($svt.Preset) -pix_fmt $pixelFormat -svtav1-params $($svt.Params) $($svt.FpsArgs) $filterAndFpsArgs"
+        $passArgs = "-pass {0}"
+    } else {
+        $encoderArgs = "-c:v libx265 -b:v ${videoBitrate}k -preset $preset -pix_fmt $pixelFormat $filterAndFpsArgs"
+        $passArgs = "-x265-params pass={0}"
     }
-    $pixelFormat = Get-CpuPixelFormat -hdrMode $hdrMode
-    return "ffmpeg -i `"$filename`" $filterArgs -c:v libsvtav1 -crf $crf -preset $preset -pix_fmt $pixelFormat -svtav1-params tune=0:keyint=5s $($fps.Args) $audioArgs -movflags +faststart `"$outputFilename`""
+    return @{
+        Pass1 = "ffmpeg -y -i `"$filename`" $encoderArgs $($passArgs -f 1) -an -f null NUL"
+        Pass2 = "ffmpeg -i `"$filename`" $encoderArgs $($passArgs -f 2) $audioArgs $(Get-VideoTagArgs -codec $codec) -movflags +faststart `"$outputFilename`""
+        Note  = $note
+    }
 }
 #endregion
 
@@ -2509,7 +2775,7 @@ function Get-InputVideoDetails {
     param (
         [string]$filename
     )
-    $json = ffprobe -v error -show_entries "format=duration,size:stream=codec_type,codec_name,width,height,avg_frame_rate,pix_fmt,color_transfer,bit_rate,channels" -of json "$filename" | Out-String
+    $json = ffprobe -v error -show_entries "format=duration,size:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,pix_fmt,color_transfer,bit_rate,channels:stream_side_data=rotation" -of json "$filename" | Out-String
     try {
         $probe = $json | ConvertFrom-Json
     } catch {
@@ -2526,6 +2792,8 @@ function Get-InputVideoDetails {
     if ($video.avg_frame_rate -match "^(\d+)/(\d+)$" -and [double]$matches[2] -gt 0) {
         $fps = [math]::Round([double]$matches[1] / [double]$matches[2], 2)
     }
+    # A phone video can be stored sideways with a rotation; ffmpeg turns it upright when the CPU decodes it
+    $rotation = ($video.side_data_list | Where-Object { $null -ne $_.rotation } | Select-Object -First 1).rotation
     $durationSeconds = 0
     [double]::TryParse([string]$probe.format.duration, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$durationSeconds) | Out-Null
 
@@ -2535,7 +2803,9 @@ function Get-InputVideoDetails {
         VideoCodec      = $video.codec_name
         Width           = $video.width
         Height          = $video.height
+        Sideways        = ([math]::Abs([int]$rotation) % 180 -eq 90)
         Fps             = $fps
+        FrameRate       = $video.r_frame_rate
         PixelFormat     = $video.pix_fmt
         HdrType         = Get-HdrType -filename $filename
         HasAudio        = [bool]$audio
@@ -2679,27 +2949,36 @@ function Remove-ScriptOutputFile {
     }
 }
 
-# Same as Invoke-EncodeWithFallback in ReduceVideoQuality.ps1: runs the encode on the GPU (full QSV transcode);
-# if ffmpeg fails or the output has no video frames, deletes the unfinished output file and runs the encode on the CPU
+# Same as Invoke-EncodeWithFallback in ReduceVideoQuality.ps1, the first way that works: full QSV transcode (gpuCommand, ""
+# if the GPU does not decode the video), the CPU decodes and the GPU encodes (gpuEncodeCommand), full software transcode.
+# If ffmpeg fails or the output has no video frames, the unfinished output file is deleted before the next way.
 function Invoke-EncodeWithFallbackJob {
     param (
         [bool]$useGpu,
         [string]$gpuCommand,
+        [string]$gpuEncodeCommand,
         [string]$cpuCommand,
         [string]$outputFilename,
         [string]$stepText,
         [double]$totalSeconds,
         [string]$workingDirectory
     )
+    $ways = @()
+    if ($useGpu -and $gpuCommand) {
+        $ways += @{ Command = $gpuCommand; Text = "video on the GPU, full QSV transcode"; Next = "trying again: the CPU decodes, the GPU encodes" }
+    }
     if ($useGpu) {
-        $exitCode = Invoke-FfmpegProcess -command $gpuCommand -stepText "$stepText (video on the GPU, full QSV transcode)" -totalSeconds $totalSeconds -workingDirectory $workingDirectory
+        $ways += @{ Command = $gpuEncodeCommand; Text = "the CPU decodes, the GPU encodes"; Next = "switching to full software transcode" }
+    }
+    foreach ($way in $ways) {
+        $exitCode = Invoke-FfmpegProcess -command $way.Command -stepText "$stepText ($($way.Text))" -totalSeconds $totalSeconds -workingDirectory $workingDirectory
         if ($sync.CancelRequested) {
             return $exitCode
         }
         if ($exitCode -ne 0) {
-            Write-JobLog "GPU encode failed (ffmpeg exit code $exitCode), switching to full software transcode (libx265)."
+            Write-JobLog "GPU encode failed (ffmpeg exit code $exitCode), $($way.Next)."
         } elseif (-not (Test-OutputHasVideo -outputFilename $outputFilename)) {
-            Write-JobLog "GPU encode wrote no video frames, switching to full software transcode (libx265)."
+            Write-JobLog "GPU encode wrote no video frames, $($way.Next)."
         } else {
             return 0
         }
@@ -2715,7 +2994,7 @@ function Invoke-EncodeWithFallbackJob {
 # Runs a 2-pass encode (pass 2 only if pass 1 worked)
 # x265 writes its pass 1 statistics into the working directory (the output folder): x265_2pass.log and x265_2pass.log.cutree,
 # while pass 1 runs they are named x265_2pass.log.temp and x265_2pass.log.cutree.temp (left behind if pass 1 is cancelled);
-# they are deleted afterwards, unless files with these names were already there before
+# (SVT-AV1: ffmpeg2pass-0.log); they are deleted afterwards, unless files with these names were already there before
 function Invoke-TwoPassJob {
     param (
         [string]$pass1Command,
@@ -2724,7 +3003,7 @@ function Invoke-TwoPassJob {
         [double]$totalSeconds,
         [string]$workingDirectory
     )
-    $statsFiles = @("x265_2pass.log", "x265_2pass.log.cutree", "x265_2pass.log.temp", "x265_2pass.log.cutree.temp") | ForEach-Object { Join-Path $workingDirectory $_ }
+    $statsFiles = @("x265_2pass.log", "x265_2pass.log.cutree", "x265_2pass.log.temp", "x265_2pass.log.cutree.temp", "ffmpeg2pass-0.log") | ForEach-Object { Join-Path $workingDirectory $_ }
     $statsFilesBefore = @($statsFiles | Where-Object { Test-Path -LiteralPath $_ })
 
     $exitCode = Invoke-FfmpegProcess -command $pass1Command -stepText "$stepText, pass 1 of 2 (CPU)" -totalSeconds $totalSeconds -workingDirectory $workingDirectory
@@ -2742,8 +3021,9 @@ function Invoke-TwoPassJob {
 
 # The background work for Start: runs the commands in $request (built by the window, see Get-TranscodeRequest)
 #   Kind "Encode"  = one encode, GPU with CPU fallback (or CPU only)
-#   Kind "TwoPass" = option 2, 2-pass to 180MB
-#   Kind "AllInOne"= option 4, speed-up, then 2-pass to 180MB if the sped-up video is over 180MB
+#   Kind "TwoPass" = WhatsApp normal, 2-pass to 180MB
+#   Kind "SpeedUpThenTwoPass" = WhatsApp detailed, speed-up, then 2-pass to 180MB if the sped-up video is over 180MB
+#   Codec, CpuEncoder (its name, for the log)
 function Invoke-TranscodeJob {
     param (
         [hashtable]$request
@@ -2756,19 +3036,19 @@ function Invoke-TranscodeJob {
         }
 
         if ($request.Kind -eq "Encode") {
-            $exitCode = Invoke-EncodeWithFallbackJob -useGpu $request.UseGpu -gpuCommand $request.GpuCommand -cpuCommand $request.CpuCommand `
+            $exitCode = Invoke-EncodeWithFallbackJob -useGpu $request.UseGpu -gpuCommand $request.GpuCommand -gpuEncodeCommand $request.GpuEncodeCommand -cpuCommand $request.CpuCommand `
                 -outputFilename $outputFilename -stepText $request.StepText -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
         }
 
         if ($request.Kind -eq "TwoPass") {
-            Write-JobLog "2-pass encoding on CPU only (libx265): only 2-pass hits the 180MB target exactly. This takes longer than a normal encode."
+            Write-JobLog "2-pass encoding on CPU only ($($request.CpuEncoder)): only 2-pass hits the $($request.SizeText) target exactly. This takes longer than a normal encode."
             $exitCode = Invoke-TwoPassJob -pass1Command $request.Pass1Command -pass2Command $request.Pass2Command `
-                -stepText "2-pass to 180MB" -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
+                -stepText "2-pass to $($request.SizeText)" -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
         }
 
-        if ($request.Kind -eq "AllInOne") {
+        if ($request.Kind -eq "SpeedUpThenTwoPass") {
             $tempFilename = $request.TempFilename
-            $exitCode = Invoke-EncodeWithFallbackJob -useGpu $request.UseGpu -gpuCommand $request.GpuCommand -cpuCommand $request.CpuCommand `
+            $exitCode = Invoke-EncodeWithFallbackJob -useGpu $request.UseGpu -gpuCommand $request.GpuCommand -gpuEncodeCommand $request.GpuEncodeCommand -cpuCommand $request.CpuCommand `
                 -outputFilename $tempFilename -stepText "Step 1 of 2: speed up" -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
             if ($exitCode -eq 0 -and -not $sync.CancelRequested) {
                 Write-JobLog "DONE: Speed-up video"
@@ -2778,7 +3058,7 @@ function Invoke-TranscodeJob {
                     Write-JobLog "The Speed-up video is already under 180MB. No need to process."
                     Rename-Item -LiteralPath $tempFilename -NewName (Split-Path $outputFilename -Leaf)
                 } else {
-                    # Same math and commands as AllInOne in ReduceVideoQuality.ps1
+                    # Same math as AllInOne in ReduceVideoQuality.ps1
                     $duration = Get-VideoDuration -filename $tempFilename
                     $bitrate = [math]::Floor(1440000 / $duration)
                     if ($request.WithAudio) {
@@ -2794,15 +3074,20 @@ function Invoke-TranscodeJob {
                         $videoBitrate = $bitrate
                         $audioArgs = "-an"
                     }
-                    $fpsArgs = $request.FpsArgs
-                    $pixelFormat = $request.PixelFormat
-                    $preset = $request.Preset
+                    $svt = $null
+                    if ($request.Codec -eq "av1") {
+                        $frameRate = ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$tempFilename" | Select-Object -First 1
+                        $svt = Get-SvtAv1Settings -width $request.Width -height $request.Height -frameRate $frameRate -preset $request.Preset -fps @{ Args = $request.FpsArgs; Filter = $request.FpsFilter } -twoPass $true
+                    }
+                    $commands = Get-TwoPassCommands -filename $tempFilename -outputFilename $outputFilename -codec $request.Codec -svt $svt -videoBitrate $videoBitrate `
+                        -preset $request.Preset -pixelFormat $request.PixelFormat -filterAndFpsArgs $request.FpsArgs -audioArgs $audioArgs
 
                     Write-JobLog "The Speed-up video is over 180MB."
-                    Write-JobLog "2-pass encoding on CPU only (libx265): only 2-pass hits the 180MB target exactly. This takes longer than a normal encode."
-                    $command1 = "ffmpeg -y -i `"$tempFilename`" -c:v libx265 -b:v ${videoBitrate}k -preset $preset -pix_fmt $pixelFormat $fpsArgs -x265-params pass=1 -an -f null NUL"
-                    $command2 = "ffmpeg -i `"$tempFilename`" -c:v libx265 -b:v ${videoBitrate}k -preset $preset -pix_fmt $pixelFormat $fpsArgs -x265-params pass=2 $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
-                    $exitCode = Invoke-TwoPassJob -pass1Command $command1 -pass2Command $command2 `
+                    Write-JobLog "2-pass encoding on CPU only ($($request.CpuEncoder)): only 2-pass hits the 180MB target exactly. This takes longer than a normal encode."
+                    if ($commands.Note) {
+                        Write-JobLog $commands.Note
+                    }
+                    $exitCode = Invoke-TwoPassJob -pass1Command $commands.Pass1 -pass2Command $commands.Pass2 `
                         -stepText "Step 2 of 2: 2-pass to 180MB" -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
                 }
             }
@@ -3001,12 +3286,13 @@ $JOB_FUNCTIONS = @(
     "Invoke-MergeJob", "Get-HumanSortKey", "Get-LibraryVideoFiles", "Get-MergeVideoInfo", "Get-FolderVideoNames",
     "Get-SubtitleSources", "Get-TotalDuration", "Get-MergeLosslessEstimateMB", "Invoke-MergeGroup", "Set-MergePartCommands",
     "Get-MergePartCommands", "Test-MergeNeedsScaling", "Get-VideoFilter", "Get-VideoEncoderArgs", "Get-CpuPixelFormat",
-    "Get-InputArgs", "Get-AtempoFilter", "Get-HevcParameterSets", "Test-Utf8File", "Write-MergedSubtitles", "Read-VttFile",
+    "Get-VideoEncoderName", "Get-VideoTagArgs", "Get-SvtAv1Settings", "Get-TwoPassCommands",
+    "Get-InputArgs", "Get-AtempoFilter", "Get-VideoHeaders", "Test-Utf8File", "Write-MergedSubtitles", "Read-VttFile",
     "ConvertTo-VttMilliseconds", "Format-VttTime", "Write-MergeTextFile", "Write-MergeChapters", "Get-MergeJoinCommand",
     "Get-Mp4LanguageCode", "Get-FreeMergeOutputBase", "Get-SubtitleFileEnding", "Remove-MergeParts", "Format-VideoCount",
     "Format-Duration", "Test-MergePartDone", "Get-MergePartWorkSeconds", "Get-MergePartWorkLeft", "New-MergeProgress",
     "Start-MergeWork", "Complete-MergeWork", "Get-MergeSecondsLeft",
-    "Get-MergePartsWithOtherHeaders", "Get-HevcColourFields", "Set-MergePartColourFields", "Repair-MergePartColourFields", "Get-MergeStaleParts"
+    "Get-MergePartsWithOtherHeaders", "Get-VideoHeaderFields", "Set-MergePartColourFields", "Repair-MergePartColourFields", "Get-MergeStaleParts"
 )
 
 # Starts background work: runs $jobFunction -request $request in a new runspace
@@ -3196,11 +3482,15 @@ function Save-AppSettings {
         $ui = $app.Ui
         $settings.Choices = @{
             Mode              = $app.Mode
+            CodecIndex        = $ui.CodecCombo.SelectedIndex
+            WhatsAppModeIndex = $ui.WhatsAppModeCombo.SelectedIndex
             QualityIndex      = $app.QualityIndex
             Av1QualityIndex   = $app.Av1QualityIndex
             CustomCrf         = $ui.CustomCrfBox.Text
             HdrIndex          = $ui.HdrCombo.SelectedIndex
             PresetIndex       = $ui.PresetCombo.SelectedIndex
+            ResolutionIndex   = $ui.ResolutionCombo.SelectedIndex
+            TargetMB          = $ui.TargetBox.Text
             FpsIndex          = $app.FpsIndex
             LosslessFpsIndex  = $app.LosslessFpsIndex
             AudioIncludeIndex = $ui.AudioIncludeCombo.SelectedIndex
@@ -3212,12 +3502,14 @@ function Save-AppSettings {
             OutputFolder      = $app.CustomOutputFolder
             Merge             = @{
                 ModeIndex         = $ui.MergeModeCombo.SelectedIndex
+                CodecIndex        = $ui.MergeCodecCombo.SelectedIndex
                 OutputIndex       = $app.MergeOutputIndex
                 SubtitleIndex     = $ui.MergeSubtitleCombo.SelectedIndex
                 RatioIndex        = $ui.MergeRatioCombo.SelectedIndex
                 QualityIndex      = $ui.MergeQualityCombo.SelectedIndex
                 TargetMB          = $ui.MergeTargetBox.Text
                 PresetIndex       = $ui.MergePresetCombo.SelectedIndex
+                ResolutionIndex   = $ui.MergeResolutionCombo.SelectedIndex
                 FpsIndex          = $app.MergeFpsIndex
                 LosslessFpsIndex  = $app.MergeLosslessFpsIndex
                 VfrTypeIndex      = $ui.MergeVfrTypeCombo.SelectedIndex
@@ -3478,39 +3770,177 @@ function Update-MonoCheckUi {
 
 # $true if "Lossless" is selected (only possible in Reduce quality)
 function Test-LosslessSelected {
-    return ($app.Mode -eq "Reduce" -and $app.Ui.QualityCombo.SelectedIndex -ge 0 -and $QUALITY_CHOICES[$app.Ui.QualityCombo.SelectedIndex].Crf -eq 0)
+    if ($app.Mode -ne "Reduce" -or $app.Ui.QualityCombo.SelectedIndex -lt 0) {
+        return $false
+    }
+    return ((Get-QualityChoiceList -codec (Get-SelectedCodec))[$app.Ui.QualityCombo.SelectedIndex].Crf -eq 0)
+}
+
+# The mode of the selected tab: "Reduce", "SpeedUp", "WhatsApp" (normal), "WhatsAppDetailed" or "Merge"
+function Get-SelectedMode {
+    if ($app.Mode -eq "WhatsApp" -and $app.Ui.WhatsAppModeCombo.SelectedIndex -eq 1) {
+        return "WhatsAppDetailed"
+    }
+    return $app.Mode
+}
+
+# $true if Input File Size is selected in the WhatsApp 180MB tab
+function Test-TargetSizeSelected {
+    return ($app.Mode -eq "WhatsApp" -and $app.Ui.WhatsAppModeCombo.SelectedIndex -eq 2)
+}
+
+# The size in the Target size box, 0 if it is not a whole number of MB (at most 9 digits, so the size math stays exact)
+function Get-TargetMB {
+    $text = $app.Ui.TargetBox.Text.Trim()
+    if ($text -match "^[1-9]\d{0,8}$") {
+        return [int]$text
+    }
+    return 0
+}
+
+# "50MB" (Input File Size) or "180MB", the size of the 2-pass in the texts
+function Get-SizeTargetText {
+    if (-not (Test-TargetSizeSelected)) {
+        return "180MB"
+    }
+    $targetMB = Get-TargetMB
+    if ($targetMB -eq 0) {
+        return "target size"
+    }
+    return "${targetMB}MB"
+}
+
+# The size math of the 2-pass as a text, or the smallest possible size if no bitrate is left for the video
+function Get-SizeMathText {
+    param (
+        [int]$targetMB,
+        [double]$seconds,
+        [int]$audioKbps
+    )
+    # Whole seconds, as Get-VideoDuration reads them from ffmpeg (rounded to 1/100 s)
+    $seconds = [math]::Floor($seconds + 0.005)
+    if ($seconds -le 0) {
+        return ""
+    }
+    $videoKbps = [math]::Floor($targetMB * 8000 / $seconds) - $audioKbps
+    if ($videoKbps -le 0) {
+        return "$targetMB MB is too small for $seconds s of video (the audio alone needs $audioKbps kbit/s), at least $([math]::Ceiling(($audioKbps + 1) * $seconds / 8000)) MB."
+    }
+    return "Video bitrate: $targetMB MB x 8000 / $seconds s - $audioKbps (audio) = $videoKbps kbit/s."
+}
+
+# The Resolution list, asked only for a video above 1080p (index 1 = 1080p is the default)
+function Get-ResolutionTexts {
+    param (
+        [string]$size
+    )
+    return @("Keep original (no change)", "$size to 1080p (default)")
+}
+
+# The size of the output for the Resolution choice: Width and Height as stored in the file, Scale = "W:H" for the filters
+# ("" = no scaling). The CPU gets sideways videos turned upright, so its sides are swapped; GPU frames are not turned.
+function Get-OutputSize {
+    $output = @{ Width = $app.Input.Width; Height = $app.Input.Height; Scale = @{ Gpu = ""; Cpu = "" } }
+    $size = Get-Size1080p -width $app.Input.Width -height $app.Input.Height
+    if ($size -and $app.Ui.ResolutionCombo.SelectedIndex -eq 1 -and -not (Test-LosslessSelected)) {
+        $output.Width = $size.Width
+        $output.Height = $size.Height
+        $output.Scale.Gpu = "$($size.Width):$($size.Height)"
+        $output.Scale.Cpu = $output.Scale.Gpu
+        if ($app.Input.Sideways) {
+            $output.Scale.Cpu = "$($size.Height):$($size.Width)"
+        }
+    }
+    return $output
+}
+
+# The selected codec: "hevc" or "av1" (the Merge Library tab has its own list)
+function Get-SelectedCodec {
+    $combo = $app.Ui.CodecCombo
+    if ($app.Mode -eq "Merge") {
+        $combo = $app.Ui.MergeCodecCombo
+    }
+    return $CODEC_CHOICES[[math]::Max($combo.SelectedIndex, 0)].Codec
+}
+
+# The Video quality list of a codec (the first 3 are Good, Normal and Low in both)
+function Get-QualityChoiceList {
+    param (
+        [string]$codec
+    )
+    if ($codec -eq "av1") {
+        return $AV1_QUALITY_CHOICES
+    }
+    return $QUALITY_CHOICES
+}
+
+# GPU or CPU for the selected codec, for every encode that can run on the GPU:
+# CPU if "CPU only" is selected in settings or the Intel GPU does not encode this codec
+# Returns UseGpu, and Text = why the CPU is used
+function Get-GpuDecision {
+    param (
+        [string]$codec
+    )
+    $cpuText = "CPU ($(Get-VideoEncoderName -useGpu $false -codec $codec))"
+    if ($app.Settings.EncoderMode -eq "Cpu") {
+        return @{ UseGpu = $false; Text = "$($cpuText): 'CPU only' is selected in settings." }
+    }
+    $usable = $app.Gpu.Usable
+    if ($codec -eq "av1") {
+        $usable = $app.Gpu.Av1Usable
+    }
+    if (-not $usable) {
+        return @{ UseGpu = $false; Text = "$($cpuText): no usable Intel GPU for $($codec.ToUpper()) ($(Get-VideoEncoderName -useGpu $true -codec $codec) test encode did not work)." }
+    }
+    return @{ UseGpu = $true; Text = "" }
+}
+
+# Preset texts: the "Slow" time depends on the encoder (measured for HEVC: CPU +70-120%, GPU +30-50%)
+function Get-PresetTexts {
+    param (
+        [string]$codec,
+        [bool]$useGpu
+    )
+    if ($codec -eq "av1" -and -not $useGpu) {
+        return $AV1_PRESET_TEXTS
+    }
+    $slowText = "Slow (about 70-120% more time)"
+    if ($useGpu) {
+        $slowText = "Slow (about 30-50% more time)"
+    }
+    if ($codec -eq "av1") {
+        $slowText = "Slow (takes longer)"
+    }
+    return @("Medium (default, recommended)", $slowText)
 }
 
 # Decides where the (main) encode runs, same rules as the text mode:
-#   CPU only for: option 2 (2-pass), Lossless, "CPU only" in settings, no usable Intel GPU,
-#   and video the Intel GPU does not decode (Get-UseGpu: only h264, hevc, mpeg2video, vp9, av1)
+#   CPU only for: WhatsApp normal (2-pass), Lossless, "CPU only" in settings, no usable Intel GPU for the codec
+#   Video the Intel GPU does not decode (Test-GpuDecodesCodec): the CPU decodes it, the GPU encodes it
 # Returns UseGpu and Text (shown in the window)
 function Get-EncoderDecision {
-    $gpu = $app.Gpu
-    $cpuText = "CPU (libx265)"
-    if ($app.Mode -eq "Av1") {
-        return @{ UseGpu = $false; Text = "CPU (SVT-AV1, libsvtav1): the AV1 tab encodes on the CPU only." }
-    }
-    if ($app.Mode -eq "WhatsApp") {
-        return @{ UseGpu = $false; Text = "$($cpuText): 2-pass encoding runs on the CPU only (only 2-pass hits the 180MB target exactly)." }
+    $mode = Get-SelectedMode
+    $codec = Get-SelectedCodec
+    $cpuText = "CPU ($(Get-VideoEncoderName -useGpu $false -codec $codec))"
+    if ($mode -eq "WhatsApp") {
+        return @{ UseGpu = $false; Text = "$($cpuText): 2-pass encoding runs on the CPU only (only 2-pass hits the $(Get-SizeTargetText) target exactly)." }
     }
     if (Test-LosslessSelected) {
         return @{ UseGpu = $false; Text = "$($cpuText): Lossless runs on the CPU only (hevc_qsv has no lossless mode)." }
     }
-    if ($app.Settings.EncoderMode -eq "Cpu") {
-        return @{ UseGpu = $false; Text = "$($cpuText): 'CPU only' is selected in settings." }
+    $decision = Get-GpuDecision -codec $codec
+    if (-not $decision.UseGpu) {
+        return $decision
     }
-    if (-not $gpu.Usable) {
-        return @{ UseGpu = $false; Text = "$($cpuText): no usable Intel GPU (hevc_qsv test encode did not work)." }
+    $gpuText = "$($app.Gpu.Name) ($(Get-VideoEncoderName -useGpu $true -codec $codec)"
+    if ($mode -eq "WhatsAppDetailed") {
+        return @{ UseGpu = $true; Text = "Speed-up: $gpuText), with fallback to $cpuText. 2-pass to 180MB (if needed): $cpuText." }
     }
-    if ($app.Input -and ($app.Input.VideoCodec -notin @("h264", "hevc", "mpeg2video", "vp9", "av1"))) {
-        return @{ UseGpu = $false; Text = "$($cpuText): GPU decoding is only used for H.264, HEVC, MPEG-2, VP9 and AV1 video. This video is $($app.Input.VideoCodec)." }
+    $wayText = "full QSV transcode"
+    if ($app.Input -and -not (Test-GpuDecodesCodec -videoCodec $app.Input.VideoCodec)) {
+        $wayText = "the CPU decodes the $($app.Input.VideoCodec) video"
     }
-    $text = "GPU: $($gpu.Name) (hevc_qsv, full QSV transcode), with fallback to $cpuText."
-    if ($app.Mode -eq "AllInOne") {
-        $text = "Speed-up: $($gpu.Name) (hevc_qsv), with fallback to $cpuText. 2-pass to 180MB (if needed): $cpuText."
-    }
-    return @{ UseGpu = $true; Text = $text }
+    return @{ UseGpu = $true; Text = "GPU: $gpuText, $wayText), with fallback to $cpuText." }
 }
 
 # Shows the fields of the selected mode and fills the lists that depend on mode / lossless / encoder
@@ -3540,29 +3970,37 @@ function Update-OptionsUi {
 
 function Update-OptionFields {
     $ui = $app.Ui
-    $mode = $app.Mode
-    $isSpeedUp = ($mode -eq "SpeedUp" -or $mode -eq "AllInOne")
+    $mode = Get-SelectedMode
+    $codec = Get-SelectedCodec
+    $isSpeedUp = ($mode -eq "SpeedUp" -or $mode -eq "WhatsAppDetailed")
 
-    $ui.ModeDescriptionText.Text = $MODES[$mode].Description
-
-    # Video quality: 5 choices in Reduce quality, 3 in speed-up, none in WhatsApp, the AV1 list in the AV1 tab
-    # (the AV1 tab keeps its own choice in $app.Av1QualityIndex, the other tabs share $app.QualityIndex)
-    if ($mode -eq "Reduce") {
-        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.QualityIndex
-    } elseif ($isSpeedUp) {
-        Set-ComboItems -combo $ui.QualityCombo -texts ($QUALITY_CHOICES[0..2] | ForEach-Object { $_.Text }) -selectedIndex $app.QualityIndex
-    } elseif ($mode -eq "Av1") {
-        Set-ComboItems -combo $ui.QualityCombo -texts ($AV1_QUALITY_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.Av1QualityIndex
+    $targetSizeSelected = Test-TargetSizeSelected
+    if ($targetSizeSelected) {
+        $ui.ModeDescriptionText.Text = $MODE_DESCRIPTIONS["WhatsAppSize"]
+    } else {
+        $ui.ModeDescriptionText.Text = $MODE_DESCRIPTIONS[$mode]
     }
+    Set-Visible $ui.TargetField $targetSizeSelected
+    Set-Visible $ui.WhatsAppModeField ($app.Mode -eq "WhatsApp")
+
+    # Video quality: the whole list in Reduce File Size, Good / Normal / Low with a speed-up, none in WhatsApp normal
+    # (HEVC and AV1 each keep their own choice: $app.QualityIndex, $app.Av1QualityIndex)
+    $qualityChoices = Get-QualityChoiceList -codec $codec
+    $qualityIndex = $app.QualityIndex
+    if ($codec -eq "av1") {
+        $qualityIndex = $app.Av1QualityIndex
+    }
+    if ($isSpeedUp) {
+        $qualityChoices = $qualityChoices[0..2]
+    }
+    Set-ComboItems -combo $ui.QualityCombo -texts ($qualityChoices | ForEach-Object { $_.Text }) -selectedIndex $qualityIndex
     Set-Visible $ui.QualityField ($mode -ne "WhatsApp")
     Set-Visible $ui.RatioField $isSpeedUp
     $ratio = (Get-SpeedUpRatioList)[$ui.RatioCombo.SelectedIndex]
     $noAudioBySpeedUp = $isSpeedUp -and (Test-SpeedUpWithoutAudio -ratio $ratio)
     $lossless = Test-LosslessSelected
-    $customCrfSelected = ($mode -eq "Reduce" -and $QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf -eq -1) -or
-                         ($mode -eq "Av1" -and $AV1_QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf -eq -1)
-    Set-Visible $ui.CustomCrfField $customCrfSelected
-    if ($mode -eq "Av1") {
+    Set-Visible $ui.CustomCrfField ($mode -eq "Reduce" -and $qualityChoices[$ui.QualityCombo.SelectedIndex].Crf -eq -1)
+    if ($codec -eq "av1") {
         $ui.CustomCrfLabel.Text = "CRF value (1 to 63, higher value means more compression)"
     } else {
         $ui.CustomCrfLabel.Text = "CRF value (1 to 51, higher value means more compression)"
@@ -3574,22 +4012,20 @@ function Update-OptionFields {
         $ui.HdrLabel.Text = "The video is detected as HDR ($($app.Input.HdrType))"
     }
     $hdrChoices = $HDR_CHOICES
-    if ($mode -eq "Av1") {
+    if ($codec -eq "av1") {
         $hdrChoices = $AV1_HDR_CHOICES
     }
     Set-ComboItems -combo $ui.HdrCombo -texts ($hdrChoices | ForEach-Object { $_.Text }) -selectedIndex $ui.HdrCombo.SelectedIndex
 
-    # Preset: the "Slow" time depends on the encoder (measured: CPU +70-120%, GPU +30-50%); the AV1 tab has the SVT-AV1 presets
     $encoder = Get-EncoderDecision
-    $slowText = "Slow (about 70-120% more time)"
-    if ($encoder.UseGpu) {
-        $slowText = "Slow (about 30-50% more time)"
+    Set-ComboItems -combo $ui.PresetCombo -texts (Get-PresetTexts -codec $codec -useGpu $encoder.UseGpu) -selectedIndex $ui.PresetCombo.SelectedIndex
+
+    # Resolution: only for a video above 1080p, not for Lossless
+    $above1080p = [bool]($app.Input -and -not $lossless -and (Get-Size1080p -width $app.Input.Width -height $app.Input.Height))
+    Set-Visible $ui.ResolutionField $above1080p
+    if ($above1080p) {
+        Set-ComboItems -combo $ui.ResolutionCombo -texts (Get-ResolutionTexts -size "$($app.Input.Width)x$($app.Input.Height)") -selectedIndex $ui.ResolutionCombo.SelectedIndex
     }
-    $presetTexts = @("Medium (default, recommended)", $slowText)
-    if ($mode -eq "Av1") {
-        $presetTexts = @($AV1_PRESET_CHOICES | ForEach-Object { $_.Text })
-    }
-    Set-ComboItems -combo $ui.PresetCombo -texts $presetTexts -selectedIndex $ui.PresetCombo.SelectedIndex
 
     # FPS: Lossless has its own list (frames are only dropped, never duplicated)
     if ($lossless) {
@@ -3617,8 +4053,8 @@ function Update-OptionFields {
         $ui.AudioIncludeCombo.IsEnabled = $false
     }
     $withAudio = $hasAudio -and (-not $noAudioBySpeedUp) -and $ui.AudioIncludeCombo.SelectedIndex -eq 0
-    # Untouched only where the video is not sped up (Reduce quality and AV1); WhatsApp does not ask the audio
-    $app.WaitingForMonoCheck = Update-AudioFields -prefix "" -withAudio $withAudio -sizeTarget ($mode -eq "WhatsApp") -allowUntouched ($mode -in @("Reduce", "Av1"))
+    # Untouched only where the video is not sped up (Reduce File Size); WhatsApp normal does not ask the audio
+    $app.WaitingForMonoCheck = Update-AudioFields -prefix "" -withAudio $withAudio -sizeTarget ($mode -eq "WhatsApp") -allowUntouched ($mode -eq "Reduce")
 
     # Notes under the options
     $notes = @()
@@ -3626,9 +4062,22 @@ function Update-OptionFields {
         $notes += $VFR_TYPE_CHOICES[$ui.VfrTypeCombo.SelectedIndex].Note
     }
     if ($mode -eq "WhatsApp" -and $withAudio) {
-        $notes += "Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate)."
+        $notes += "Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the $(Get-SizeTargetText) math subtracts the audio bitrate)."
     }
-    if ($mode -eq "AllInOne" -and $withAudio) {
+    if ($targetSizeSelected -and $app.Input -and (Get-TargetMB) -gt 0 -and -not $app.WaitingForMonoCheck) {
+        $audioKbps = 0
+        if ($withAudio) {
+            $audioKbps = 96
+            if ((Get-AudioAnswers -check $app.MonoCheck -monoIndex 0 -audioTypeIndex 0).SameOrMono) {
+                $audioKbps = 64
+            }
+        }
+        $notes += Get-SizeMathText -targetMB (Get-TargetMB) -seconds $app.Input.DurationSeconds -audioKbps $audioKbps
+        if ((Get-TargetMB) * 1000000 -ge $app.Input.SizeBytes) {
+            $notes += "The target is not smaller than the input file: the quality does not get better than the input."
+        }
+    }
+    if ($mode -eq "WhatsAppDetailed" -and $withAudio) {
         $notes += "If the 2-pass to 180MB is needed, its audio is Opus 64k mono if mono was chosen, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate)."
     }
     if ($lossless) {
@@ -3736,23 +4185,30 @@ function Set-InputVideo {
 #endregion
 
 
-#region ===== Start: builds the commands from the options (same as the 4 options of the text mode) =====
+#region ===== Start: builds the commands from the options (HEVC: same as the 4 options of the text mode) =====
 
-# Returns the options as values: Crf, HdrMode, Preset, Av1Preset (AV1 tab), Fps (Args, Filter), WithAudio, AudioArgs, AudioNote,
+# Returns the options as values: Crf, HdrMode, Preset, Codec, Fps (Args, Filter), WithAudio, AudioArgs, AudioNote,
 # AudioKbps, Mono, Ratio
 # Returns Error (text) if an entry is not valid
 function Get-SelectedOptions {
     $ui = $app.Ui
-    $mode = $app.Mode
-    $options = @{ Error = "" }
+    $mode = Get-SelectedMode
+    $options = @{ Error = ""; Codec = Get-SelectedCodec; TargetMB = 180 }
+    if (Test-TargetSizeSelected) {
+        $options.TargetMB = Get-TargetMB
+        if ($options.TargetMB -eq 0) {
+            $options.Error = "Invalid target size: enter a whole number of MB, e.g. 180 or 2000."
+            return $options
+        }
+    }
 
     $options.Crf = 28
     $maxCrf = 51
-    if ($mode -eq "Av1") {
-        $options.Crf = $AV1_QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf
+    if ($options.Codec -eq "av1") {
         $maxCrf = 63
-    } elseif ($mode -ne "WhatsApp") {
-        $options.Crf = $QUALITY_CHOICES[$ui.QualityCombo.SelectedIndex].Crf
+    }
+    if ($mode -ne "WhatsApp") {
+        $options.Crf = (Get-QualityChoiceList -codec $options.Codec)[$ui.QualityCombo.SelectedIndex].Crf
     }
     if ($options.Crf -eq -1) {
         $parsedCrf = 0
@@ -3764,7 +4220,7 @@ function Get-SelectedOptions {
         }
     }
 
-    $isSpeedUp = ($mode -eq "SpeedUp" -or $mode -eq "AllInOne")
+    $isSpeedUp = ($mode -eq "SpeedUp" -or $mode -eq "WhatsAppDetailed")
     $options.Ratio = 0
     if ($isSpeedUp) {
         $options.Ratio = [double](Get-SpeedUpRatioList)[$ui.RatioCombo.SelectedIndex]
@@ -3778,9 +4234,6 @@ function Get-SelectedOptions {
     $options.Preset = "medium"
     if ($ui.PresetCombo.SelectedIndex -eq 1) {
         $options.Preset = "slow"
-    }
-    if ($mode -eq "Av1") {
-        $options.Av1Preset = $AV1_PRESET_CHOICES[$ui.PresetCombo.SelectedIndex].Preset
     }
 
     if ($options.Crf -eq 0) {
@@ -3832,9 +4285,27 @@ function Get-TranscodeRequest {
     if ($options.AudioNote) {
         $notes += $options.AudioNote
     }
-    $request = @{ OutputFilename = $outputFilename; Notes = $notes; TotalSeconds = $app.Input.DurationSeconds }
+    $codec = $options.Codec
+    $mode = Get-SelectedMode
+    $request = @{
+        OutputFilename = $outputFilename
+        Notes          = $notes
+        TotalSeconds   = $app.Input.DurationSeconds
+        Codec          = $codec
+        CpuEncoder     = Get-VideoEncoderName -useGpu $false -codec $codec
+        SizeText       = "$($options.TargetMB)MB"
+        Error          = ""
+    }
+    $outputSize = Get-OutputSize
+    if ($outputSize.Scale.Gpu) {
+        $request.Notes += "Resolution: $($app.Input.Width)x$($app.Input.Height) to $($outputSize.Width)x$($outputSize.Height)."
+    }
+    $svt = $null
+    if ($codec -eq "av1") {
+        $svt = Get-SvtAv1Settings -width $outputSize.Width -height $outputSize.Height -frameRate $app.Input.FrameRate -preset $options.Preset -fps $fps -twoPass ($mode -eq "WhatsApp")
+    }
 
-    switch ($app.Mode) {
+    switch ($mode) {
         "Reduce" {
             if ($options.Crf -eq 0) {
                 # Lossless: same command as Reduce-VideoQuality in ReduceVideoQuality.ps1
@@ -3855,21 +4326,29 @@ function Get-TranscodeRequest {
             } else {
                 $request.Kind = "Encode"
                 $request.UseGpu = $encoder.UseGpu
-                $request.GpuCommand = Get-ReduceQualityCommand -filename $filename -outputFilename $outputFilename -useGpu $true -hdrMode $options.HdrMode -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
-                $request.CpuCommand = Get-ReduceQualityCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $options.HdrMode -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
+                $encode = @{ filename = $filename; outputFilename = $outputFilename; hdrMode = $options.HdrMode; crf = $options.Crf; preset = $options.Preset; fps = $fps; audioArgs = $options.AudioArgs; codec = $codec; svt = $svt; scale = $outputSize.Scale }
+                if (Test-GpuDecodesCodec -videoCodec $app.Input.VideoCodec) {
+                    $request.GpuCommand = Get-ReduceQualityCommand @encode -useGpu $true
+                }
+                $request.GpuEncodeCommand = Get-ReduceQualityCommand @encode -useGpu $true -cpuDecode $true
+                $request.CpuCommand = Get-ReduceQualityCommand @encode -useGpu $false
                 $request.StepText = "Encoding"
             }
         }
         "WhatsApp" {
-            # Same math and commands as WhatsApp-VideoQuality in ReduceVideoQuality.ps1
+            # Same math as WhatsApp-VideoQuality in ReduceVideoQuality.ps1 (180 x 8000 = 1440000)
             $duration = Get-VideoDuration -filename $filename
-            $videoFilter = Get-VideoFilter -useGpu $false -hdrMode $options.HdrMode -speedUpFilter "" -fpsFilter $fps.Filter
+            if ($duration -le 0) {
+                $request.Error = "The video is shorter than 1 second; the size math needs its duration in whole seconds."
+                return $request
+            }
+            $videoFilter = Get-VideoFilter -useGpu $false -hdrMode $options.HdrMode -speedUpFilter "" -fpsFilter $fps.Filter -scale $outputSize.Scale
             $filterAndFpsArgs = $fps.Args
             if ($videoFilter) {
                 $filterAndFpsArgs = "-vf `"$videoFilter`" $filterAndFpsArgs"
             }
             $pixelFormat = Get-CpuPixelFormat -hdrMode $options.HdrMode
-            $bitrate = [math]::Floor(1440000 / $duration)
+            $bitrate = [math]::Floor($options.TargetMB * 8000 / $duration)
             if ($options.WithAudio) {
                 # AAC 128k (not used: Opus keeps the same quality with fewer bits, so the video gets more of the 180MB)
                 # $videoBitrate = [math]::Floor($bitrate - 128)
@@ -3880,36 +4359,51 @@ function Get-TranscodeRequest {
                 $videoBitrate = $bitrate
                 $audioArgs = "-an"
             }
-            $preset = $options.Preset
+            $sizeMathText = Get-SizeMathText -targetMB $options.TargetMB -seconds $duration -audioKbps ($bitrate - $videoBitrate)
+            if ($videoBitrate -le 0) {
+                $request.Error = $sizeMathText
+                return $request
+            }
+            $request.Notes += $sizeMathText
+            $commands = Get-TwoPassCommands -filename $filename -outputFilename $outputFilename -codec $codec -svt $svt -videoBitrate $videoBitrate -sizeText $request.SizeText `
+                -preset $options.Preset -pixelFormat $pixelFormat -filterAndFpsArgs $filterAndFpsArgs -audioArgs $audioArgs
             $request.Kind = "TwoPass"
-            $request.Pass1Command = "ffmpeg -y -i `"$filename`" -c:v libx265 -b:v ${videoBitrate}k -preset $preset -pix_fmt $pixelFormat $filterAndFpsArgs -x265-params pass=1 -an -f null NUL"
-            $request.Pass2Command = "ffmpeg -i `"$filename`" -c:v libx265 -b:v ${videoBitrate}k -preset $preset -pix_fmt $pixelFormat $filterAndFpsArgs -x265-params pass=2 $audioArgs -tag:v hvc1 -movflags +faststart `"$outputFilename`""
+            $request.Pass1Command = $commands.Pass1
+            $request.Pass2Command = $commands.Pass2
+            if ($commands.Note) {
+                $request.Notes += $commands.Note
+            }
         }
         "SpeedUp" {
             $request.Kind = "Encode"
             $request.UseGpu = $encoder.UseGpu
-            $request.GpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $true -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
-            $request.CpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $outputFilename -useGpu $false -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
+            $encode = @{ filename = $filename; outputFilename = $outputFilename; hdrMode = $options.HdrMode; ratio = $options.Ratio; crf = $options.Crf; preset = $options.Preset; fps = $fps; audioArgs = $options.AudioArgs; codec = $codec; svt = $svt; scale = $outputSize.Scale }
+            if (Test-GpuDecodesCodec -videoCodec $app.Input.VideoCodec) {
+                $request.GpuCommand = Get-SpeedUpCommand @encode -useGpu $true
+            }
+            $request.GpuEncodeCommand = Get-SpeedUpCommand @encode -useGpu $true -cpuDecode $true
+            $request.CpuCommand = Get-SpeedUpCommand @encode -useGpu $false
             $request.StepText = "Speeding up"
             $request.TotalSeconds = $app.Input.DurationSeconds / $options.Ratio
         }
-        "Av1" {
-            $request.Kind = "Encode"
-            $request.UseGpu = $false
-            $request.CpuCommand = Get-Av1Command -filename $filename -outputFilename $outputFilename -hdrMode $options.HdrMode -crf $options.Crf -preset $options.Av1Preset -fps $fps -audioArgs $options.AudioArgs
-            $request.StepText = "Encoding AV1"
-        }
-        "AllInOne" {
+        "WhatsAppDetailed" {
             # Temporary file in the output folder (never in the system temp folder), deleted at the end
             $tempFilename = Get-FreeOutputPath -folder $folder -baseName "temp"
-            $request.Kind = "AllInOne"
+            $request.Kind = "SpeedUpThenTwoPass"
             $request.UseGpu = $encoder.UseGpu
             $request.TempFilename = $tempFilename
-            $request.GpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $true -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
-            $request.CpuCommand = Get-SpeedUpCommand -filename $filename -outputFilename $tempFilename -useGpu $false -hdrMode $options.HdrMode -ratio $options.Ratio -crf $options.Crf -preset $options.Preset -fps $fps -audioArgs $options.AudioArgs
+            $encode = @{ filename = $filename; outputFilename = $tempFilename; hdrMode = $options.HdrMode; ratio = $options.Ratio; crf = $options.Crf; preset = $options.Preset; fps = $fps; audioArgs = $options.AudioArgs; codec = $codec; svt = $svt; scale = $outputSize.Scale }
+            if (Test-GpuDecodesCodec -videoCodec $app.Input.VideoCodec) {
+                $request.GpuCommand = Get-SpeedUpCommand @encode -useGpu $true
+            }
+            $request.GpuEncodeCommand = Get-SpeedUpCommand @encode -useGpu $true -cpuDecode $true
+            $request.CpuCommand = Get-SpeedUpCommand @encode -useGpu $false
             $request.WithAudio = $options.WithAudio
             $request.Mono = $options.Mono
             $request.FpsArgs = $fps.Args
+            $request.FpsFilter = $fps.Filter
+            $request.Width = $outputSize.Width
+            $request.Height = $outputSize.Height
             $request.PixelFormat = Get-CpuPixelFormat -hdrMode $options.HdrMode
             $request.Preset = $options.Preset
             $request.TotalSeconds = $app.Input.DurationSeconds / $options.Ratio
@@ -3930,6 +4424,10 @@ function Start-Transcode {
         return
     }
     $request = Get-TranscodeRequest -options $options
+    if ($request.Error) {
+        [System.Windows.MessageBox]::Show($app.Window, $request.Error, "HEVC Transcoder", "OK", "Warning") | Out-Null
+        return
+    }
     Save-AppSettings
 
     Set-RunningUi -running $true
@@ -4016,8 +4514,8 @@ function Set-RunningUi {
         [bool]$running
     )
     $ui = $app.Ui
-    $names = @("ModeReduceTab", "ModeWhatsAppTab", "ModeSpeedUpTab", "ModeAllInOneTab", "InputPathBox", "BrowseButton", "ChangeOutputButton", "UseInputFolderButton", "OptionsPanel", "UpdateFfmpegMenuItem",
-               "ModeMergeTab", "ModeAv1Tab", "MergeLibraryBox", "MergeBrowseButton", "MergeChangeOutputButton", "MergeDefaultOutputButton", "MergeOptionsPanel")
+    $names = @("ModeReduceTab", "ModeSpeedUpTab", "ModeWhatsAppTab", "InputPathBox", "BrowseButton", "ChangeOutputButton", "UseInputFolderButton", "OptionsPanel", "UpdateFfmpegMenuItem",
+               "ModeMergeTab", "MergeLibraryBox", "MergeBrowseButton", "MergeChangeOutputButton", "MergeDefaultOutputButton", "MergeOptionsPanel")
     foreach ($name in $names) {
         $ui[$name].IsEnabled = -not $running
     }
@@ -4064,9 +4562,11 @@ function Update-JobProgress {
         $percent = [math]::Min(100, $sync.DoneSeconds / $sync.TotalSeconds * 100)
         $ui.ProgressBar.Value = $percent
         $detail = ("{0:N0}%   " -f $percent) + $detail
-        if ($sync.Speed -and [double]$sync.Speed -gt 0) {
-            $left = [TimeSpan]::FromSeconds(($sync.TotalSeconds - $sync.DoneSeconds) / [double]$sync.Speed)
-            $detail += ("   this step: about {0:hh\:mm\:ss} left   speed {1}x" -f $left, $sync.Speed)
+        # Read once: the background work empties it when the next step starts, and 0 would divide by zero
+        $speed = $sync.Speed
+        if ($speed -and [double]$speed -gt 0) {
+            $left = [TimeSpan]::FromSeconds(($sync.TotalSeconds - $sync.DoneSeconds) / [double]$speed)
+            $detail += ("   this step: about {0:hh\:mm\:ss} left   speed {1}x" -f $left, $speed)
         }
     }
     $ui.ProgressDetailText.Text = $detail
@@ -4196,37 +4696,38 @@ function Get-MergeOutputFolder {
     return ""
 }
 
-# Which encoder the merge uses, as text for the window. Get-MergePlan decides it for each output file:
-# the GPU only if every video of the file can use it (all parts of one file must come from the same encoder)
+# $true if output files above 1080p are made 1080p (never for Lossless)
+function Test-MergeTo1080p {
+    return ($app.Ui.MergeResolutionCombo.SelectedIndex -eq 1 -and (Get-SelectedMergeMode) -ne "Lossless")
+}
+
+# Which encoder the merge uses, as text for the window (Get-MergePlan decides which videos the CPU decodes)
 function Get-MergeEncoderText {
     param (
-        [string]$mode
+        [string]$mode,
+        [string]$codec
     )
-    $cpuText = "CPU (libx265)"
+    $cpuText = "CPU ($(Get-VideoEncoderName -useGpu $false -codec $codec))"
     if ($mode -eq "TargetSize") {
         return "$($cpuText): 2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly)."
     }
     if ($mode -eq "Lossless") {
         return "$($cpuText): Lossless runs on the CPU only (hevc_qsv has no lossless mode)."
     }
-    if ($app.Settings.EncoderMode -eq "Cpu") {
-        return "$($cpuText): 'CPU only' is selected in settings."
+    $decision = Get-GpuDecision -codec $codec
+    if (-not $decision.UseGpu) {
+        return $decision.Text
     }
-    if (-not $app.Gpu.Usable) {
-        return "$($cpuText): no usable Intel GPU (hevc_qsv test encode did not work)."
-    }
-    $text = "GPU: $($app.Gpu.Name) (hevc_qsv, full QSV transcode), with fallback to $cpuText."
+    $text = "GPU: $($app.Gpu.Name) ($(Get-VideoEncoderName -useGpu $true -codec $codec), full QSV transcode), with fallback to $cpuText."
     if ($app.Merge) {
-        $cpuFiles = @()
+        $cpuDecodeCount = 0
         foreach ($group in (Get-SelectedMergeGroups)) {
             $infos = @($group.Videos | ForEach-Object { $app.Merge.VideoInfos[$_] })
-            $format = Get-MergeVideoFormat -videoInfos $infos
-            if ($infos | Where-Object { Get-MergeGpuProblem -videoInfo $_ -format $format }) {
-                $cpuFiles += "$($group.Name).mp4"
-            }
+            $format = Get-MergeVideoFormat -videoInfos $infos -to1080p (Test-MergeTo1080p)
+            $cpuDecodeCount += @($infos | Where-Object { Get-MergeCpuDecodeReason -videoInfo $_ -format $format }).Count
         }
-        if ($cpuFiles.Count -gt 0) {
-            $text += " On the CPU: $($cpuFiles -join ', ') (a video has another size, is rotated, has non-square pixels or has a codec the GPU does not decode, and all parts of one file must come from the same encoder; the Log shows which)."
+        if ($cpuDecodeCount -gt 0) {
+            $text += " Decoded and scaled on the CPU, encoded on the GPU: $(Format-VideoCount -count $cpuDecodeCount) (another size, rotated, non-square pixels or a codec the GPU does not decode; the Log shows which)."
         }
     }
     return $text
@@ -4236,6 +4737,14 @@ function Get-MergeEncoderText {
 function Update-MergeOptionFields {
     $ui = $app.Ui
     $merge = $app.Merge
+    $codec = Get-SelectedCodec
+    # AV1 has no Lossless (only HEVC lossless is proven)
+    $modeChoices = $MERGE_MODE_CHOICES
+    if ($codec -eq "av1") {
+        $modeChoices = $MERGE_MODE_CHOICES[0..2]
+    }
+    Set-ComboItems -combo $ui.MergeModeCombo -texts ($modeChoices | ForEach-Object { $_.Text }) -selectedIndex $ui.MergeModeCombo.SelectedIndex
+    Set-ComboItems -combo $ui.MergeQualityCombo -texts ((Get-QualityChoiceList -codec $codec)[0..2] | ForEach-Object { $_.Text }) -selectedIndex $ui.MergeQualityCombo.SelectedIndex
     $mode = Get-SelectedMergeMode
     $lossless = ($mode -eq "Lossless")
 
@@ -4245,13 +4754,23 @@ function Update-MergeOptionFields {
     Set-Visible $ui.MergeQualityField ($mode -in @("Reduce", "SpeedUp"))
     Set-Visible $ui.MergeTargetField ($mode -eq "TargetSize")
 
-    # Preset: the "Slow" time depends on the encoder (measured: CPU +70-120%, GPU +30-50%)
-    $encoderText = Get-MergeEncoderText -mode $mode
-    $slowText = "Slow (about 70-120% more time)"
-    if ($encoderText.StartsWith("GPU")) {
-        $slowText = "Slow (about 30-50% more time)"
+    # Resolution: only if the most common size of an output file is above 1080p, not for Lossless
+    $sizeAbove1080p = ""
+    if ($merge -and -not $lossless) {
+        foreach ($group in (Get-SelectedMergeGroups)) {
+            $groupFormat = Get-MergeVideoFormat -videoInfos @($group.Videos | ForEach-Object { $merge.VideoInfos[$_] })
+            if (-not $sizeAbove1080p -and (Get-Size1080p -width $groupFormat.Width -height $groupFormat.Height)) {
+                $sizeAbove1080p = "$($groupFormat.Width)x$($groupFormat.Height)"
+            }
+        }
     }
-    Set-ComboItems -combo $ui.MergePresetCombo -texts @("Medium (default, recommended)", $slowText) -selectedIndex $ui.MergePresetCombo.SelectedIndex
+    Set-Visible $ui.MergeResolutionField ([bool]$sizeAbove1080p)
+    if ($sizeAbove1080p) {
+        Set-ComboItems -combo $ui.MergeResolutionCombo -texts (Get-ResolutionTexts -size $sizeAbove1080p) -selectedIndex $ui.MergeResolutionCombo.SelectedIndex
+    }
+
+    $encoderText = Get-MergeEncoderText -mode $mode -codec $codec
+    Set-ComboItems -combo $ui.MergePresetCombo -texts (Get-PresetTexts -codec $codec -useGpu $encoderText.StartsWith("GPU")) -selectedIndex $ui.MergePresetCombo.SelectedIndex
 
     # FPS: Lossless has its own list (frames are only dropped, never duplicated)
     if ($lossless) {
@@ -4324,10 +4843,10 @@ function Update-MergeOptionFields {
                 $notes += "HDR videos found: they are converted to SDR with tone mapping, the output is 8-bit."
             }
         }
-        $format = Get-MergeVideoFormat -videoInfos $merge.AllInfos
-        $otherSizes = @($merge.AllInfos | Where-Object { Test-MergeNeedsScaling -videoInfo $_ -format $format })
+        $format = Get-MergeVideoFormat -videoInfos $merge.AllInfos -to1080p (Test-MergeTo1080p)
+        $otherSizes = @($merge.AllInfos | Where-Object { Test-MergeOtherSize -videoInfo $_ -format $format })
         if ($otherSizes.Count -gt 0 -and -not $lossless) {
-            $notes += "Other size than $($format.Width)x$($format.Height), or rotated: $($otherSizes.Count) of $(Format-VideoCount -count $merge.AllInfos.Count), scaled to fit with black bars (on the CPU)."
+            $notes += "Other size than $($format.SourceWidth)x$($format.SourceHeight), or rotated: $($otherSizes.Count) of $(Format-VideoCount -count $merge.AllInfos.Count), scaled to fit with black bars (on the CPU)."
         }
         if ($format.MixedFrameRates -and -not $lossless -and $FPS_CHOICES[$ui.MergeFpsCombo.SelectedIndex].Args -eq "") {
             $notes += "The videos have different frame rates: FPS 'Original' uses the most common one of each output file."
@@ -4480,11 +4999,12 @@ function Get-MergeSelectedOptions {
     $ui = $app.Ui
     $merge = $app.Merge
     $mode = Get-SelectedMergeMode
-    $options = @{ Mode = $mode; Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AudioArgs = ""; AudioKbps = 0; TargetMB = 0; UseGpu = $false; SubtitleMode = "none"; Error = "" }
+    $codec = Get-SelectedCodec
+    $options = @{ Mode = $mode; Codec = $codec; Ratio = 1; Crf = 28; Preset = "medium"; WithAudio = $false; AudioArgs = ""; AudioKbps = 0; TargetMB = 0; UseGpu = $false; SubtitleMode = "none"; To1080p = Test-MergeTo1080p; Error = "" }
 
     if ($mode -in @("Reduce", "SpeedUp")) {
-        $options.UseGpu = $app.Gpu.Usable -and $app.Settings.EncoderMode -ne "Cpu"
-        $options.Crf = $QUALITY_CHOICES[$ui.MergeQualityCombo.SelectedIndex].Crf
+        $options.UseGpu = (Get-GpuDecision -codec $codec).UseGpu
+        $options.Crf = (Get-QualityChoiceList -codec $codec)[$ui.MergeQualityCombo.SelectedIndex].Crf
     }
     if ($mode -eq "SpeedUp") {
         $options.Ratio = (Get-SpeedUpRatioList)[$ui.MergeRatioCombo.SelectedIndex]
@@ -4584,6 +5104,9 @@ function Start-Merge {
     foreach ($plan in $plans) {
         $durationText = Format-Duration -seconds $plan.TotalSeconds
         Add-LogLine "Output: $(Join-Path $outputFolder $plan.Name).mp4 ($(Format-VideoCount -count $plan.Parts.Count), $durationText, $($plan.Format.Width)x$($plan.Format.Height))"
+        if ($plan.Format.SourceHeight -ne $plan.Format.Height -or $plan.Format.SourceWidth -ne $plan.Format.Width) {
+            Add-LogLine "  Resolution: $($plan.Format.SourceWidth)x$($plan.Format.SourceHeight) to $($plan.Format.Width)x$($plan.Format.Height)."
+        }
     }
     $app.PendingRequest = @{ Plans = $plans; Options = $options }
 
@@ -5351,16 +5874,17 @@ $WINDOW_XAML = @'
 
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,18,0">
                     <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="20" Text="&#xE714;" Foreground="{DynamicResource ToggleButtonOnColor}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                    <TextBlock Text="HEVC Transcoder" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="HEVC Transcoder" FontSize="16" FontWeight="SemiBold"/>
+                        <TextBlock Text="Output is always .mp4" FontSize="11" Opacity="0.7"/>
+                    </StackPanel>
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                    <ToggleButton Name="ModeReduceTab"   Style="{StaticResource TabToggleButton}" Content="Reduce quality"/>
+                    <ToggleButton Name="ModeReduceTab"   Style="{StaticResource TabToggleButton}" Content="Reduce File Size"/>
+                    <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Reduce with Speed Up"/>
                     <ToggleButton Name="ModeWhatsAppTab" Style="{StaticResource TabToggleButton}" Content="WhatsApp 180MB"/>
-                    <ToggleButton Name="ModeSpeedUpTab"  Style="{StaticResource TabToggleButton}" Content="Speed up"/>
-                    <ToggleButton Name="ModeAllInOneTab" Style="{StaticResource TabToggleButton}" Content="All in one"/>
                     <ToggleButton Name="ModeMergeTab"    Style="{StaticResource TabToggleButton}" Content="Merge Library"/>
-                    <ToggleButton Name="ModeAv1Tab"      Style="{StaticResource TabToggleButton}" Content="AV1 CPU (Beta)"/>
                 </StackPanel>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
@@ -5381,7 +5905,7 @@ $WINDOW_XAML = @'
                             <StackPanel>
                                 <TextBlock Text="Encoder" Style="{StaticResource FieldLabel}" Margin="8,4,0,2"/>
                                 <MenuItem Name="EncoderAutoMenuItem" Header="Auto: Intel GPU, with CPU fallback" IsCheckable="True"/>
-                                <MenuItem Name="EncoderCpuMenuItem"  Header="CPU only (libx265)" IsCheckable="True"/>
+                                <MenuItem Name="EncoderCpuMenuItem"  Header="CPU only" IsCheckable="True"/>
                                 <Separator/>
                                 <MenuItem Name="RememberMenuItem" Header="Remember my choices" IsCheckable="True"
                                           ToolTip="Saves the output folder and the last used options in %AppData%\HEVCTranscoder\settings.json. Theme, encoder and this setting are always saved there."/>
@@ -5470,6 +5994,18 @@ $WINDOW_XAML = @'
                         <TextBlock Text="OPTIONS" Style="{StaticResource SectionTitle}"/>
                         <TextBlock Name="ModeDescriptionText" Style="{StaticResource MutedText}" Margin="2,0,0,12"/>
                         <WrapPanel Name="OptionsPanel">
+                            <StackPanel Name="WhatsAppModeField" Style="{StaticResource Field}">
+                                <TextBlock Text="Mode" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="WhatsAppModeCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="TargetField" Style="{StaticResource Field}">
+                                <TextBlock Text="Target size of the output file in MB (1 MB = 1,000,000 bytes)" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Name="TargetBox" Text="180"/>
+                            </StackPanel>
+                            <StackPanel Name="CodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Codec" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="CodecCombo"/>
+                            </StackPanel>
                             <StackPanel Name="RatioField" Style="{StaticResource Field}">
                                 <TextBlock Text="Speed up ratio" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="RatioCombo"/>
@@ -5489,6 +6025,10 @@ $WINDOW_XAML = @'
                             <StackPanel Name="PresetField" Style="{StaticResource Field}">
                                 <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="PresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="ResolutionField" Style="{StaticResource Field}">
+                                <TextBlock Text="Resolution" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="ResolutionCombo"/>
                             </StackPanel>
                             <StackPanel Name="FpsField" Style="{StaticResource Field}">
                                 <TextBlock Name="FpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>
@@ -5539,7 +6079,7 @@ $WINDOW_XAML = @'
                     <StackPanel>
                         <TextBlock Text="INPUT LIBRARY" Style="{StaticResource SectionTitle}"/>
                         <TextBlock Style="{StaticResource MutedText}" Margin="2,0,0,10"
-                                   Text="All videos of a folder and its subfolders, in human order (1. 2. ... 9. 10., not machine order), merged into 8-bit HEVC: one file, or one file per top-level folder, with a chapter for every video and the subtitles."/>
+                                   Text="All videos of a folder and its subfolders, in human order (1. 2. ... 9. 10., not machine order), merged into 8-bit HEVC or AV1: one file, or one file per top-level folder, with a chapter for every video and the subtitles."/>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -5604,6 +6144,10 @@ $WINDOW_XAML = @'
                                 <TextBlock Text="Merge mode" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergeModeCombo"/>
                             </StackPanel>
+                            <StackPanel Name="MergeCodecField" Style="{StaticResource Field}">
+                                <TextBlock Text="Codec" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeCodecCombo"/>
+                            </StackPanel>
                             <StackPanel Name="MergeOutputField" Style="{StaticResource Field}">
                                 <TextBlock Text="Output" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergeOutputCombo"/>
@@ -5627,6 +6171,10 @@ $WINDOW_XAML = @'
                             <StackPanel Name="MergePresetField" Style="{StaticResource Field}">
                                 <TextBlock Text="Preset" Style="{StaticResource FieldLabel}"/>
                                 <ComboBox Name="MergePresetCombo"/>
+                            </StackPanel>
+                            <StackPanel Name="MergeResolutionField" Style="{StaticResource Field}">
+                                <TextBlock Text="Resolution (the most common size of the videos)" Style="{StaticResource FieldLabel}"/>
+                                <ComboBox Name="MergeResolutionCombo"/>
                             </StackPanel>
                             <StackPanel Name="MergeFpsField" Style="{StaticResource Field}">
                                 <TextBlock Name="MergeFpsLabel" Text="FPS" Style="{StaticResource FieldLabel}"/>
@@ -5851,7 +6399,10 @@ function Show-TranscoderWindow {
         if (Test-SpeedUpWithoutAudio -ratio $ratio) { "${ratio}x (no audio)" } else { "${ratio}x" }
     }
     Set-ComboItems -combo $ui.RatioCombo -texts $ratioTexts -selectedIndex $ratioIndex
+    Set-ComboItems -combo $ui.CodecCombo -texts ($CODEC_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $settings.Choices.CodecIndex -default 0)
+    Set-ComboItems -combo $ui.WhatsAppModeCombo -texts $WHATSAPP_MODE_CHOICES -selectedIndex (Get-SavedIndex -value $settings.Choices.WhatsAppModeIndex -default 0)
     Set-ComboItems -combo $ui.VfrTypeCombo -texts ($VFR_TYPE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $vfrTypeIndex
+    Set-ComboItems -combo $ui.ResolutionCombo -texts (Get-ResolutionTexts) -selectedIndex (Get-SavedIndex -value $settings.Choices.ResolutionIndex -default 1)
 
     # Merge Library tab: lists with fixed texts, remembered choices (defaults: Reduce quality, subtitles Both, 2x, Good, Movie)
     $mergeChoices = $null
@@ -5870,10 +6421,12 @@ function Show-TranscoderWindow {
         if ($mergeChoices.OutputFolder -and (Test-Path -LiteralPath $mergeChoices.OutputFolder -PathType Container)) { $app.MergeOutputFolder = [string]$mergeChoices.OutputFolder }
     }
     Set-ComboItems -combo $ui.MergeModeCombo -texts ($MERGE_MODE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.ModeIndex -default 0)
+    Set-ComboItems -combo $ui.MergeCodecCombo -texts ($CODEC_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.CodecIndex -default 0)
     Set-ComboItems -combo $ui.MergeSubtitleCombo -texts ($MERGE_SUBTITLE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.SubtitleIndex -default 3)
     Set-ComboItems -combo $ui.MergeRatioCombo -texts $ratioTexts -selectedIndex (Get-SavedIndex -value $mergeChoices.RatioIndex -default ([array]::IndexOf((Get-SpeedUpRatioList), 2)))
     Set-ComboItems -combo $ui.MergeQualityCombo -texts ($QUALITY_CHOICES[0..2] | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.QualityIndex -default 0)
     Set-ComboItems -combo $ui.MergePresetCombo -texts @("Medium", "Slow") -selectedIndex (Get-SavedIndex -value $mergeChoices.PresetIndex -default 0)
+    Set-ComboItems -combo $ui.MergeResolutionCombo -texts (Get-ResolutionTexts) -selectedIndex (Get-SavedIndex -value $mergeChoices.ResolutionIndex -default 1)
     Set-ComboItems -combo $ui.MergeVfrTypeCombo -texts ($VFR_TYPE_CHOICES | ForEach-Object { $_.Text }) -selectedIndex (Get-SavedIndex -value $mergeChoices.VfrTypeIndex -default 0)
 
     # Restore the remembered choices
@@ -5887,6 +6440,7 @@ function Show-TranscoderWindow {
         $app.MonoIndex = Get-SavedIndex -value $choices.MonoIndex -default 0
         $app.AudioTypeIndex = Get-SavedIndex -value $choices.AudioTypeIndex -default 0
         if ($choices.CustomCrf) { $ui.CustomCrfBox.Text = [string]$choices.CustomCrf }
+        if ($choices.TargetMB) { $ui.TargetBox.Text = [string]$choices.TargetMB }
         if ($choices.OutputFolder -and (Test-Path -LiteralPath $choices.OutputFolder -PathType Container)) { $app.CustomOutputFolder = [string]$choices.OutputFolder }
         $app.QualityIndex = Get-SavedIndex -value $choices.QualityIndex -default 0
         $app.Av1QualityIndex = Get-SavedIndex -value $choices.Av1QualityIndex -default 0
@@ -5982,9 +6536,9 @@ function Show-TranscoderWindow {
     $ui.AboutMenuItem.Add_Click({
         $app.Ui.SettingsPopup.IsOpen = $false
         $about = "HEVC Transcoder $APP_VERSION`n`n" +
-                 "Output is tuned 8-bit HEVC (10-bit only when an HDR video is kept as HDR, or for Lossless of a 10-bit video).`n" +
-                 "AV1 CPU (Beta) tab: AV1 with SVT-AV1 (libsvtav1) on the CPU, 8-bit (10-bit only when an HDR video is kept as HDR).`n" +
-                 "Same options and ffmpeg commands as ReduceVideoQuality.ps1.`n`n" +
+                 "Output is tuned 8-bit HEVC or AV1 (10-bit only when an HDR video is kept as HDR, or for Lossless of a 10-bit video).`n" +
+                 "AV1: on the Intel GPU (av1_qsv) if it encodes AV1, else SVT-AV1 (libsvtav1) on the CPU.`n" +
+                 "HEVC: same options and ffmpeg commands as ReduceVideoQuality.ps1.`n`n" +
                  "FFmpeg: $(Get-FfmpegVersionText)`n" +
                  "GPU: $($app.Gpu.Name)`n`n" +
                  "$GITHUB_URL`n`n" +
@@ -6041,7 +6595,7 @@ function Show-TranscoderWindow {
         $e.Handled = $true
     })
     # Preview: the window gets the drop first, also when the video is dropped on the path text box
-    # A folder opens the Merge Library tab, a file the video tabs (Reduce quality if the Merge Library tab is open)
+    # A folder opens the Merge Library tab, a file the video tabs (Reduce File Size if the Merge Library tab is open)
     $window.Add_PreviewDrop({
         param($sender, $e)
         $files = $e.Data.GetData([System.Windows.DataFormats]::FileDrop)
@@ -6094,7 +6648,7 @@ function Show-TranscoderWindow {
         Update-OptionsUi
         Save-AppSettings
     })
-    foreach ($combo in @($ui.MergeModeCombo, $ui.MergeSubtitleCombo, $ui.MergeRatioCombo, $ui.MergeQualityCombo, $ui.MergePresetCombo, $ui.MergeVfrTypeCombo)) {
+    foreach ($combo in @($ui.MergeModeCombo, $ui.MergeSubtitleCombo, $ui.MergeRatioCombo, $ui.MergeQualityCombo, $ui.MergePresetCombo, $ui.MergeResolutionCombo, $ui.MergeVfrTypeCombo)) {
         $combo.Add_SelectionChanged({ Update-OptionsUi })
     }
     $ui.MergeOutputCombo.Add_SelectionChanged({
@@ -6152,10 +6706,14 @@ function Show-TranscoderWindow {
     })
 
     # --- Options: lists that change other fields ---
-    # The AV1 tab keeps its own quality choice, the other tabs share one
+    $ui.CodecCombo.Add_SelectionChanged({ Update-OptionsUi })
+    $ui.WhatsAppModeCombo.Add_SelectionChanged({ Update-OptionsUi })
+    # The calculated video bitrate follows the typed size
+    $ui.TargetBox.Add_TextChanged({ Update-OptionsUi })
+    $ui.MergeCodecCombo.Add_SelectionChanged({ Update-OptionsUi })
     $ui.QualityCombo.Add_SelectionChanged({
         if (-not $app.Updating -and $app.Ui.QualityCombo.SelectedIndex -ge 0) {
-            if ($app.Mode -eq "Av1") { $app.Av1QualityIndex = $app.Ui.QualityCombo.SelectedIndex } else { $app.QualityIndex = $app.Ui.QualityCombo.SelectedIndex }
+            if ((Get-SelectedCodec) -eq "av1") { $app.Av1QualityIndex = $app.Ui.QualityCombo.SelectedIndex } else { $app.QualityIndex = $app.Ui.QualityCombo.SelectedIndex }
             Update-OptionsUi
         }
     })
@@ -6252,7 +6810,7 @@ function Show-TranscoderWindow {
 
 #region ===== Start: terminal checks (same as ReduceVideoQuality.ps1), then the window =====
 function Start-HevcTranscoderApp {
-    Write-Host "WELCOME TO HEVC Transcoder output is tuned 8-bit HEVC."
+    Write-Host "WELCOME TO HEVC Transcoder output is tuned 8-bit HEVC or AV1."
     Write-Host " "
 
     # The window (WPF) needs an STA thread: Windows PowerShell (powershell.exe) has one, PowerShell 7 (pwsh) does not
@@ -6275,6 +6833,9 @@ function Start-HevcTranscoderApp {
 
     # Detect the Intel GPU once at startup
     $gpu = Get-IntelGpu
+    # AV1 needs a newer Intel GPU (Arc, Core Ultra): the same test encode as for HEVC
+    ffmpeg -hide_banner -loglevel quiet -f lavfi -i color=black:s=1280x720:d=0.1 -c:v av1_qsv -f null -
+    $gpu.Av1Usable = ($LASTEXITCODE -eq 0)
 
     Write-Host "Opening the window... (this terminal shows messages while the window is open)"
     Show-TranscoderWindow -gpu $gpu

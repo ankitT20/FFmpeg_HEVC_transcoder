@@ -1,6 +1,6 @@
 # Linux: the full app (all tabs, Merge library, GPU, encodes that survive a closed terminal)
 
-The Linux version has the same five tabs as the Windows window. Every ffmpeg command is built by the bash backend
+The Linux version has the same four tabs as the Windows window. Every ffmpeg command is built by the bash backend
 `linux/core/hevc-core.sh`; the Rust TUI (`linux/tui`) only asks the questions and shows what the backend prints.
 
 ## Overview
@@ -19,11 +19,11 @@ flowchart LR
 
 | Tab | Backend | Video encoder | Notes |
 |---|---|---|---|
-| 1 Reduce quality | `encode --mode reduce` | GPU or CPU; Lossless: CPU (libx265) | HEVC or AV1 |
-| 2 WhatsApp 180 MB | `encode --mode whatsapp` | CPU only (2-pass) | video kbit/s = floor(1440000 / s) - audio; SVT-AV1 capped at 100000 |
-| 3 Speed up | `encode --mode speedup --ratio N` | GPU or CPU | from 7x without audio |
-| 4 All in one | `encode --mode allinone --ratio N` | step 1 GPU or CPU, step 2 CPU (2-pass) | step 2 only if the sped-up file is 180 MB or more |
-| 5 Merge library | `merge-scan`, then `merge --mode reduce/speedup/target-size/lossless` | GPU or CPU per output file; target size and lossless: CPU | same rules as Merger.ps1 |
+| 1 Reduce File Size | `encode --mode reduce` | GPU or CPU; Lossless: CPU (libx265) | HEVC or AV1 |
+| 2 Reduce with Speed Up | `encode --mode speedup --ratio N` | GPU or CPU | from 7x without audio |
+| 3 WhatsApp 180MB, Normal | `encode --mode whatsapp` | CPU only (2-pass) | video kbit/s = floor(1440000 / s) - audio; SVT-AV1 capped at 100000 |
+| 3 WhatsApp 180MB, Detailed | `encode --mode whatsapp --whatsapp-mode detailed --ratio N` | step 1 GPU or CPU, step 2 CPU (2-pass) | step 2 only if the sped-up file is 180 MB or more |
+| 4 Merge Library | `merge-scan`, then `merge --mode reduce/speedup/target-size/lossless` | GPU or CPU per output file; target size and lossless: CPU | same rules as Merger.ps1 |
 
 ## Merge library
 
@@ -33,7 +33,7 @@ flowchart TD
     A --> P[merge_plan per output file: size, fps, sample rate, bitrate, GPU or CPU]
     P --> Parts[parts: one encode per video, FLAC audio, -t exact length; kept for resume]
     Parts --> H{headers equal to part 1?}
-    H -->|colour fields only| R[hevc_metadata / av1_metadata repair, no new encode]
+    H -->|colour, frame rate or level fields| R[hevc_metadata / av1_metadata repair, no new encode]
     H -->|stale parts of an earlier run| Redo[made again, once]
     H -->|equal| Sub[subtitles: one merged WebVTT per label]
     R --> Sub
@@ -51,7 +51,9 @@ flowchart TD
 ## GPU
 
 `gpu-detect` runs a 0.1 s test encode (black video made in memory, nothing written) in the order NVENC, QSV, VAAPI and
-prints `gpu_kind`, `gpu_name`, `gpu_hevc`, `gpu_av1`. The TUI runs it once at the start and passes `--gpu <kind>`.
+prints `gpu_kind`, `gpu_name`, `gpu_hevc`, `gpu_av1`. If that GPU encodes only one of the codecs, the next ones are tried for the
+other codec (`gpu_second_kind`, `gpu_second_name`). The TUI runs it at the start and passes `--gpu <kind>` of the GPU that encodes the
+chosen codec, so a GPU is always used when one can encode it.
 
 | | NVENC | QSV | VAAPI |
 |---|---|---|---|
@@ -63,13 +65,12 @@ prints `gpu_kind`, `gpu_name`, `gpu_hevc`, `gpu_av1`. The TUI runs it once at th
 | Preset medium / slow | p4 / p7 | medium / veryslow | none |
 | VFR output | `-bf 0` | `-bf 0` | `-bf 0` |
 
-CPU only: Lossless, every 2-pass, video codecs other than H.264 / HEVC / MPEG-2 / VP9 / AV1, and "CPU only" in Settings.
-A merge file uses the GPU only if every video of it can (same size, not rotated, square pixels, a codec the GPU decodes),
-because parts from different encoders can have other headers.
+CPU only: Lossless, every 2-pass, and "CPU only" in Settings. Video the GPU does not decode, and merge videos that must be scaled
+or turned, are decoded on the CPU and encoded on the GPU, see [av1-and-gpu-chain.md](av1-and-gpu-chain.md).
 
-Fallback: if the GPU encode exits with an error or writes no video frames, the output is deleted and the same encode runs
-on the CPU. In a merge the whole file is then made on the CPU (`MERGE_GPU_FAILED`), and the time-left estimate counts
-the part work again.
+Fallback: full GPU transcode, then CPU decode + GPU encode, then all on the CPU. In a merge the first step back is for one part
+(`MERGE_CPU_DECODE`); if the GPU encoder fails, the whole file is made on the CPU (`MERGE_GPU_FAILED`), because parts from
+different encoders can have other headers, and the time-left estimate counts the part work again.
 
 ## Encodes that survive a closed terminal
 
@@ -94,13 +95,15 @@ sequenceDiagram
 ```
 
 - A job runs while there is no `exit_code` file and `/proc/<pid>/cmdline` still names hevc-core.sh (a pid used again by
-  another program does not count).
+  another program does not count). `follow` asks twice, 0.1 s apart, before it says "ended": right after a start the file is
+  empty for a moment (448 of 3000 test starts).
 - The size estimate, the left/right check, merge-scan and gpu-detect are short and still use pipes.
 
 ## Tested on a real GPU (Colab Tesla T4)
 
 - **Driver:** the FFmpeg 9.1 build needs NVENC API 13.1 = NVIDIA driver 610 or newer. With driver 580, `gpu-detect` prints
-  `gpu_note` (the app logs it) and everything runs on the CPU. FFmpeg 8.1 works with driver 580.
+  `gpu_note` (the app logs it) and everything runs on the CPU. FFmpeg 8.1 works with driver 580 and can be chosen in Settings,
+  see [ffmpeg-8.1-for-old-nvidia-drivers.md](ffmpeg-8.1-for-old-nvidia-drivers.md).
 - **Frame check bug found and fixed:** with HDR light-level side data, `ffprobe -of csv` prints `120,`; the frame count is
   now cut at the comma (before, HDR keep on NVENC fell back to the CPU).
 - **Quality (Big Buck Bunny 1080p, 10 s, VMAF):**
@@ -114,7 +117,9 @@ sequenceDiagram
 | NVENC p4 cq 39 | 1.99 MB | 78.0 |
 | NVENC p7 cq 35 | 3.40 MB | 85.7 |
 
-NVENC cq = CRF + 7 matches the x265 quality; CRF + 1 (the QSV rule from Windows) gives files about 2.7x larger.
+For this film-like clip, NVENC cq = CRF + 7 matches the x265 quality and CRF + 1 (the QSV rule from Windows) gives files about 2.7x
+larger. **For screen recordings CRF + 1 fits:** a 5 minute 720p course video (slow, VFR 24) has VMAF 95.5 with CRF + 1 against 95.3 with
+x265, and 93.1 with CRF + 7; the GPU file is 37 % larger than the CPU file (3 course videos: 19 to 50 %).
 
 ## Known limits (shortcuts)
 
@@ -123,7 +128,7 @@ NVENC cq = CRF + 7 matches the x265 quality; CRF + 1 (the QSV rule from Windows)
 | VAAPI uses `/dev/dri/renderD128` | PCs with two GPUs: add a device option |
 | NVENC tone mapping runs on the CPU | libplacebo (Vulkan) could do it on the GPU |
 | AV1 GPU quality numbers are not calibrated | compare sizes on an AV1 GPU (RTX 40, Arc, RX 7000) |
-| NVENC uses CRF + 1 (QSV rule) | the T4 sweep says CRF + 7 gives the x265 quality; waits for the user's decision |
+| NVENC uses CRF + 1 (QSV rule) | right for screen recordings; films get larger files than needed (CRF + 7 would match x265 there) |
 | One earlier job is picked up per app start | several jobs that ended while the app was closed |
 | Two app copies follow the same job | the first that sees the end deletes the folder |
 
@@ -131,7 +136,7 @@ NVENC cq = CRF + 7 matches the x265 quality; CRF + 1 (the QSV rule from Windows)
 
 | Script | Where | Result |
 |---|---|---|
-| `linux/tests/core_test.sh` | instabox (no GPU) | 99 / 99 (GPU commands by dry run, CPU fallback by a real encode) |
-| `linux/tests/merge_test.sh` | instabox | 70 / 70 |
-| `linux/tests/tui_test.sh` | instabox, tmux | 100 / 100 (incl. tmux kill-session during an encode, re-attach, cancel) |
-| `linux/tests/gpu_test.sh` | Colab Tesla T4, driver 580, FFmpeg 8.1 | 32 / 32 (reduce, slow, HDR keep, HDR tonemap, VFR, VFR + tonemap, speed up, all in one, MPEG-4 to CPU, cancel, merge) |
+| `linux/tests/core_test.sh` | instabox (no GPU) | 128 / 128 (GPU commands by dry run, CPU fallback by a real encode) |
+| `linux/tests/merge_test.sh` | instabox | 79 / 79 |
+| `linux/tests/tui_test.sh` | instabox, tmux | 133 / 133 (incl. tmux kill-session during an encode, re-attach, cancel) |
+| `linux/tests/gpu_test.sh` | Colab Tesla T4, driver 580, FFmpeg 8.1 | 42 / 42 (reduce, slow, HDR keep, HDR tonemap, VFR, VFR + tonemap, speed up, WhatsApp detailed, merge of 25 and 60 fps with VFR, MPEG-4 / WMV2 / ProRes / 10-bit H.264 input, cancel, merge with mixed sizes and codecs) |

@@ -1,6 +1,6 @@
 // The state of the app and what each key does.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,23 +12,24 @@ use crate::core::{self, CoreEvent, Job, JobKind};
 use crate::form::{self, Codec, Field, Quality};
 use crate::picker::{Picker, PickerMode, PickerResult};
 use crate::settings::{home_folder, Settings};
-use crate::theme::{self, ThemeKind};
+use crate::theme::{self, theme_index, THEMES};
 
-pub const TAB_TITLES: [&str; 5] = ["Reduce quality", "WhatsApp 180 MB", "Speed up", "All in one", "Merge library"];
+pub const TAB_TITLES: [&str; 4] = ["Reduce File Size", "Reduce with Speed Up", "WhatsApp 180MB", "Merge Library"];
 
-// The --mode of the backend for each tab (Merge library has its own backend commands)
-const TAB_MODES: [&str; 5] = ["reduce", "whatsapp", "speedup", "allinone", "merge"];
+// The --mode of the backend for each tab (Merge Library has its own backend commands)
+const TAB_MODES: [&str; 4] = ["reduce", "speedup", "whatsapp", "merge"];
 
 // What each tab does (the descriptions of the Windows window)
-const TAB_DESCRIPTIONS: [&str; 5] = [
+const TAB_DESCRIPTIONS: [&str; 4] = [
     "HEVC or AV1 at the chosen quality (CRF), or lossless (HEVC).",
-    "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode.",
     "Speeds up video and audio by the ratio.",
-    "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB.",
+    "WhatsApp highest quality video, 180MB limit, without sending as document: 2-pass encode to exactly 180MB. Runs on the CPU only, because only 2-pass hits the size exactly. This takes longer than a normal encode.",
     "Merges a library (a folder with videos, also in subfolders) into one video with a chapter for every video, same as Merger.ps1 on Windows.",
 ];
-
-
+const WHATSAPP_DETAILED_DESCRIPTION: &str =
+    "Speeds up video and audio, then makes a 2-pass encode to exactly 180MB if the sped-up video is over 180MB.";
+const WHATSAPP_SIZE_DESCRIPTION: &str =
+    "2-pass encode to exactly the size you type in (1 MB = 1,000,000 bytes). The app calculates the video bitrate from the size, the duration and the audio. Runs on the CPU only, because only 2-pass hits the size exactly.";
 
 // What a popup over the main screen shows
 pub enum Popup {
@@ -45,6 +46,7 @@ pub enum ConfirmAction {
     StartLosslessEncode,
     CancelEncode,
     CancelAndQuit,
+    SwitchFfmpeg,
 }
 
 // Progress of the running encode, from the backend's -progress lines
@@ -63,6 +65,9 @@ pub struct ScreenAreas {
     pub tabs: Rect,
     pub form: Rect,
     pub form_offset: usize,
+    // how many rows of the form show fields; the Start button is below them
+    pub form_rows: usize,
+    pub start: Rect,
     pub log: Rect,
     pub popup: Rect,
     pub popup_list: Rect,
@@ -71,7 +76,8 @@ pub struct ScreenAreas {
 
 pub struct App {
     pub tab: usize,
-    pub theme: ThemeKind,
+    // index in theme::THEMES
+    pub theme: usize,
     pub ascii_borders: bool,
     pub border_mode: usize,
     pub input: String,
@@ -81,22 +87,26 @@ pub struct App {
     pub quality: Quality,
     pub custom_crf: String,
     pub preset: usize,
+    // index in form::RESOLUTION_CHOICES
+    pub resolution: usize,
     pub hdr: usize,
     pub fps: usize,
     pub lossless_fps: usize,
     pub vfr_type: usize,
-    // index in form::RATIO_CHOICES (Speed up, All in one)
+    // index in form::RATIO_CHOICES (Reduce with Speed Up, WhatsApp detailed)
     pub ratio: usize,
+    // index in form::WHATSAPP_MODE_CHOICES
+    pub whatsapp_mode: usize,
     // Audio: 0 = with audio, 1 = without; mono 0 = yes, 1 = no; audio_type 0 = mixed or music, 1 = human voice;
     // audio_key = the chosen --audio key, "" = the recommended one (it changes with the answers)
     pub include_audio: usize,
     pub mono: usize,
     pub audio_type: usize,
     pub audio_key: String,
-    // The left/right check of the chosen video, and of all videos of the library (Merge library tab)
+    // The left/right check of the chosen video, and of all videos of the library (Merge Library tab)
     video_check: AudioCheck,
     library_check: AudioCheck,
-    // Merge library: the folder, its merge-scan (running, then its values), and the merge choices
+    // Merge Library: the folder, its merge-scan (running, then its values), and the merge choices
     pub library: String,
     library_scan: Option<Job>,
     library_values: HashMap<String, String>,
@@ -129,9 +139,13 @@ pub struct App {
     job_values: HashMap<String, String>,
     settings: Settings,
     pub screen: Cell<ScreenAreas>,
+    // the buttons of the last drawn screen: where, and the key a click on it presses
+    pub buttons: RefCell<Vec<(Rect, KeyCode)>>,
     // the log line about a job of an earlier run, shown when its replayed output has been read (core "caught_up")
     reattach_note: Option<String>,
-    // gpu-detect (runs once at the start) and its values; encoder_mode: index in ENCODER_CHOICES (Settings)
+    // ffmpeg-use: the change of the FFmpeg version chosen in Settings, while it runs
+    ffmpeg_job: Option<Job>,
+    // gpu-detect (at the start and after ffmpeg-use) and its values; encoder_mode: index in ENCODER_CHOICES (Settings)
     gpu_job: Option<Job>,
     gpu_values: HashMap<String, String>,
     pub encoder_mode: usize,
@@ -143,18 +157,23 @@ pub const BORDER_CHOICES: [&str; 3] = ["Auto", "Unicode", "ASCII"];
 // Encoder choice in Settings, as on Windows: the GPU when it can be used (with fallback to the CPU), or always the CPU
 pub const ENCODER_CHOICES: [&str; 2] = ["Auto (GPU when possible)", "CPU only"];
 
-// Video codecs the GPU path decodes (same list as hevc-core.sh and Windows)
-const GPU_DECODE_CODECS: [&str; 5] = ["h264", "hevc", "mpeg2video", "vp9", "av1"];
+// True if the GPU decodes this video codec (same lists as gpu_decodes in hevc-core.sh); the GPU encodes every video
+fn gpu_decodes(kind: &str, video_codec: &str) -> bool {
+    match video_codec {
+        "h264" | "hevc" | "mpeg2video" | "vp9" | "av1" => true,
+        "mpeg4" | "vc1" | "vp8" => kind == "nvenc",
+        _ => false,
+    }
+}
 
 impl App {
     pub fn new() -> App {
         let settings = Settings::load();
-        let theme = if settings.get("theme", "dark") == "light" { ThemeKind::Light } else { ThemeKind::Dark };
         let codec = if settings.get("codec", "hevc") == "av1" { Codec::Av1 } else { Codec::Hevc };
         let border_mode = settings.get_index("borders", 0).min(BORDER_CHOICES.len() - 1);
         let mut app = App {
             tab: 0,
-            theme,
+            theme: theme_index(&settings.get("theme", "")),
             ascii_borders: false,
             border_mode,
             input: String::new(),
@@ -164,11 +183,13 @@ impl App {
             quality: Quality::Good,
             custom_crf: String::new(),
             preset: settings.get_index("preset", 0).min(1),
+            resolution: settings.get_index("resolution", form::DEFAULT_RESOLUTION).min(form::RESOLUTION_CHOICES.len() - 1),
             hdr: 0,
             fps: settings.get_index("fps", 0).min(form::FPS_CHOICES.len() - 1),
             lossless_fps: 0,
             vfr_type: settings.get_index("vfr_type", 0).min(1),
             ratio: settings.get_index("ratio", form::DEFAULT_RATIO_INDEX).min(form::RATIO_CHOICES.len() - 1),
+            whatsapp_mode: settings.get_index("whatsapp_mode", 0).min(form::WHATSAPP_MODE_CHOICES.len() - 1),
             include_audio: settings.get_index("include_audio", 0).min(1),
             mono: settings.get_index("mono", 0).min(1),
             audio_type: settings.get_index("audio_type", 0).min(1),
@@ -200,6 +221,8 @@ impl App {
             encoder_mode: settings.get_index("encoder", 0).min(ENCODER_CHOICES.len() - 1),
             settings,
             screen: Cell::new(ScreenAreas::default()),
+            buttons: RefCell::new(Vec::new()),
+            ffmpeg_job: None,
             gpu_job: None,
             gpu_values: HashMap::new(),
             reattach_note: None,
@@ -207,26 +230,24 @@ impl App {
         app.apply_border_mode();
         app.add_log("WELCOME TO HEVC Transcoder output is tuned 8-bit HEVC or AV1.");
         app.add_log(&format!("Backend: {}", core::core_path().display()));
-        match core::start(JobKind::GpuDetect, vec!["gpu-detect".to_string()]) {
-            Ok(job) => app.gpu_job = Some(job),
-            Err(error) => app.add_log(&format!("GPU check did not start: {}", error)),
-        }
+        app.start_gpu_detect();
         app.reattach_job();
         app
     }
 
     pub fn save_settings(&mut self) {
-        let theme = if self.theme == ThemeKind::Light { "light" } else { "dark" };
         let codec = if self.codec == Codec::Av1 { "av1" } else { "hevc" };
-        self.settings.set("theme", theme);
+        self.settings.set("theme", THEMES[self.theme].name);
         self.settings.set("codec", codec);
         self.settings.set("borders", self.border_mode);
         self.settings.set("encoder", self.encoder_mode);
         self.settings.set("output_folder", &self.output_folder);
         self.settings.set("preset", self.preset);
+        self.settings.set("resolution", self.resolution);
         self.settings.set("fps", self.fps);
         self.settings.set("vfr_type", self.vfr_type);
         self.settings.set("ratio", self.ratio);
+        self.settings.set("whatsapp_mode", self.whatsapp_mode);
         self.settings.set("merge_mode", self.merge_mode);
         self.settings.set("per_folder", self.per_folder);
         self.settings.set("target_mb", &self.target_mb);
@@ -260,13 +281,13 @@ impl App {
         self.job.is_some()
     }
 
-    // Lossless: the quality Lossless in Reduce quality, the merge mode Lossless in Merge library
+    // Lossless: the quality Lossless in Reduce File Size, the merge mode Lossless in Merge Library
     fn is_lossless(&self) -> bool {
-        (self.tab == 0 && self.quality == Quality::Lossless) || (self.tab == 4 && self.merge_mode_key() == "lossless")
+        (self.tab == 0 && self.quality == Quality::Lossless) || (self.is_merge() && self.merge_mode_key() == "lossless")
     }
 
-    fn is_merge(&self) -> bool {
-        self.tab == 4
+    pub fn is_merge(&self) -> bool {
+        self.tab == 3
     }
 
     // The merge modes of the codec: AV1 has no Lossless (only HEVC lossless is proven)
@@ -306,16 +327,82 @@ impl App {
         self.library_folder_groups() > 1 && self.per_folder == 1
     }
 
-    fn is_whatsapp(&self) -> bool {
-        self.tab == 1
+    // WhatsApp 180MB, mode Normal (to 180MB) and Input File Size (to the typed size): always a 2-pass
+    fn is_whatsapp_two_pass(&self) -> bool {
+        self.tab == 2 && !self.is_whatsapp_detailed()
     }
 
-    // Speed up and All in one
+    fn is_whatsapp_size(&self) -> bool {
+        self.tab == 2 && form::WHATSAPP_MODE_CHOICES[self.whatsapp_mode].1 == "size"
+    }
+
+    // The size the 2-pass of the WhatsApp tab makes, for the texts
+    fn size_target_text(&self) -> String {
+        match self.target_size_mb() {
+            _ if !self.is_whatsapp_size() => "180MB".to_string(),
+            Ok(value) => format!("{}MB", value),
+            Err(_) => "target size".to_string(),
+        }
+    }
+
+    // The typed target size (at most 9 digits, as in hevc-core.sh)
+    fn target_size_mb(&self) -> Result<u64, String> {
+        match self.target_mb.parse::<u64>() {
+            Ok(value) if (1..=999_999_999).contains(&value) => Ok(value),
+            _ => Err("Target size: please enter a whole number of MB, e.g. 180 or 2000.".to_string()),
+        }
+    }
+
+    // Opus 64k mono when left and right are the same (or all sources are mono), else Opus 96k stereo; not asked
+    fn size_target_mono(&self) -> bool {
+        self.audio_check_value("same_left_right") == "yes" || self.audio_check_value("all_mono") == "yes"
+    }
+
+    // The size math of hevc-core.sh, shown before Start; None while the video or its audio check is missing
+    fn size_math_text(&self) -> Option<String> {
+        let target = self.target_size_mb().ok()?;
+        let seconds = (self.video_value("duration_s").parse::<f64>().ok()? + 0.005) as u64;
+        if seconds == 0 || (self.with_audio() && !self.audio_check_done()) {
+            return None;
+        }
+        let audio = if !self.with_audio() { 0 } else if self.size_target_mono() { 64 } else { 96 };
+        let total = target * 8000 / seconds;
+        if total <= audio {
+            let minimum = ((audio + 1) * seconds).div_ceil(8000);
+            return Some(format!("{} MB is too small for this video, at least {} MB.", target, minimum));
+        }
+        let mut text = format!("Video bitrate: {} MB x 8000 / {} s - {} (audio) = {} kbit/s.", target, seconds, audio, total - audio);
+        if std::fs::metadata(&self.input).is_ok_and(|file| target * 1_000_000 >= file.len()) {
+            text.push_str(" The target is not smaller than the input file: the quality does not get better than the input.");
+        }
+        Some(text)
+    }
+
+    // The size of a video above 1080p, e.g. "3840x2160", None if there is nothing to ask. Merge Library: the most common size of
+    // an output file (merge-scan); Lossless always keeps the size
+    fn size_above_1080p(&self) -> Option<String> {
+        if self.is_lossless() {
+            return None;
+        }
+        if self.is_merge() {
+            let key = if self.per_folder_chosen() { "above_1080p_folder" } else { "above_1080p_one" };
+            return Some(self.library_value(key)).filter(|size| !size.is_empty());
+        }
+        let (width, height) = (self.video_value("width"), self.video_value("height"));
+        form::above_1080p(&width, &height).then(|| format!("{}x{}", width, height))
+    }
+
+    // WhatsApp 180MB, mode Detailed: a speed-up, then a 2-pass to 180MB only if it is over 180MB
+    fn is_whatsapp_detailed(&self) -> bool {
+        self.tab == 2 && self.whatsapp_mode == 1
+    }
+
+    // Reduce with Speed Up and WhatsApp detailed
     fn is_speed_up(&self) -> bool {
-        self.tab == 2 || self.tab == 3
+        self.tab == 1 || self.is_whatsapp_detailed()
     }
 
-    // The speed-up ratio is used: Speed up, All in one, and the merge mode Speed up
+    // The speed-up ratio is used: Reduce with Speed Up, WhatsApp detailed, and the merge mode Speed up
     fn uses_ratio(&self) -> bool {
         self.is_speed_up() || (self.is_merge() && self.merge_mode_key() == "speedup")
     }
@@ -325,8 +412,8 @@ impl App {
         self.uses_ratio() && form::ratio_without_audio(self.ratio)
     }
 
-    // The quality used in this tab: Speed up and All in one offer Good / Normal / Low only, so Lossless or Custom CRF
-    // chosen in Reduce quality counts as Good there (the choice of Reduce quality stays); Merge library has no
+    // The quality used in this tab: Reduce with Speed Up and WhatsApp detailed offer Good / Normal / Low only, so Lossless or
+    // Custom CRF chosen in Reduce File Size counts as Good there (the choice of Reduce File Size stays); Merge Library has no
     // Lossless quality (it is a merge mode)
     fn mode_quality(&self) -> Quality {
         if self.is_speed_up() && !matches!(self.quality, Quality::Good | Quality::Normal | Quality::Low) {
@@ -348,22 +435,31 @@ impl App {
         }
     }
 
-    // Untouched audio only where the video is not sped up (Reduce quality; WhatsApp does not ask the audio)
+    // Untouched audio only where the video is not sped up (Reduce File Size; the WhatsApp 2-pass modes do not ask the audio)
     fn allow_untouched(&self) -> bool {
         self.tab == 0
     }
 
-    // Lines under the video info: what the tab does, and how the audio of the 180 MB tabs is chosen (as the Windows window)
+    // Lines under the video info: what the tab does, and how the audio of the 180MB 2-pass is chosen (as the Windows window)
     pub fn mode_notes(&self) -> Vec<String> {
-        let mut notes = vec![TAB_DESCRIPTIONS[self.tab].to_string()];
+        let description = if self.is_whatsapp_detailed() {
+            WHATSAPP_DETAILED_DESCRIPTION
+        } else if self.is_whatsapp_size() {
+            WHATSAPP_SIZE_DESCRIPTION
+        } else {
+            TAB_DESCRIPTIONS[self.tab]
+        };
+        // The calculated bitrate first: on a small screen the last lines are cut off
+        let mut notes = if self.is_whatsapp_size() { Vec::from_iter(self.size_math_text()) } else { Vec::new() };
+        notes.push(description.to_string());
         if self.is_merge() {
             notes.extend(self.merge_notes());
             return notes;
         }
-        if self.is_whatsapp() && self.with_audio() {
-            notes.push("Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate).".to_string());
+        if self.is_whatsapp_two_pass() && self.with_audio() {
+            notes.push(format!("Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the {} math subtracts the audio bitrate).", self.size_target_text()));
         }
-        if self.tab == 3 && self.with_audio() {
+        if self.is_whatsapp_detailed() && self.with_audio() {
             notes.push("If the 2-pass to 180MB is needed, its audio is Opus 64k mono if mono was chosen, otherwise Opus 96k stereo (the 180MB math subtracts the audio bitrate).".to_string());
         }
         notes
@@ -377,7 +473,7 @@ impl App {
         !self.video_value("hdr").is_empty()
     }
 
-    // Merge library: at least one video of the library has audio
+    // Merge Library: at least one video of the library has audio
     fn video_has_audio(&self) -> bool {
         if self.is_merge() {
             return self.library_value("any_audio") == "yes";
@@ -394,7 +490,7 @@ impl App {
         self.check().values.get(key).cloned().unwrap_or_default()
     }
 
-    // The left/right check of this tab: of the library in Merge library, else of the chosen video
+    // The left/right check of this tab: of the library in Merge Library, else of the chosen video
     fn check(&self) -> &AudioCheck {
         if self.is_merge() { &self.library_check } else { &self.video_check }
     }
@@ -430,24 +526,34 @@ impl App {
         self.check().text()
     }
 
-    // The fields shown now: the speed-up ratio only in Speed up and All in one; no quality in WhatsApp (the 180 MB math
-    // decides the bitrate); CRF only for Custom CRF, HDR only for an HDR video (not lossless), VFR type only for a VFR
-    // choice, the audio fields only if the video has audio (WhatsApp does not ask them: Opus 64k mono or 96k stereo)
+    // The fields shown now: the speed-up ratio only in Reduce with Speed Up and WhatsApp detailed; no quality in WhatsApp
+    // normal and Input File Size (the size math decides the bitrate); CRF only for Custom CRF, Resolution only above 1080p,
+    // HDR only for an HDR video (not lossless), VFR type only for a VFR choice, the audio fields only if the video has audio (the WhatsApp 2-pass modes do not ask them: Opus 64k mono or 96k stereo)
     pub fn visible_fields(&self) -> Vec<Field> {
         if self.is_merge() {
             return self.merge_fields();
         }
-        let mut fields = vec![Field::Input, Field::Output, Field::Codec];
+        let mut fields = vec![Field::Input, Field::Output];
+        if self.tab == 2 {
+            fields.push(Field::WhatsappMode);
+        }
+        if self.is_whatsapp_size() {
+            fields.push(Field::TargetMb);
+        }
+        fields.push(Field::Codec);
         if self.is_speed_up() {
             fields.push(Field::Ratio);
         }
-        if !self.is_whatsapp() {
+        if !self.is_whatsapp_two_pass() {
             fields.push(Field::Quality);
         }
         if self.tab == 0 && self.quality == Quality::Custom {
             fields.push(Field::CustomCrf);
         }
         fields.push(Field::Preset);
+        if self.size_above_1080p().is_some() {
+            fields.push(Field::Resolution);
+        }
         if self.video_is_hdr() && !self.is_lossless() {
             fields.push(Field::Hdr);
         }
@@ -458,7 +564,7 @@ impl App {
         if self.video_has_audio() {
             fields.push(Field::IncludeAudio);
         }
-        if self.with_audio() && !self.is_whatsapp() {
+        if self.with_audio() && !self.is_whatsapp_two_pass() {
             // "Use mono?" only when the check found left and right the same; a mono source needs no question
             if self.audio_check_value("same_left_right") == "yes" {
                 fields.push(Field::Mono);
@@ -470,7 +576,7 @@ impl App {
         fields
     }
 
-    // The fields of Merge library, in the order of the questions of Merger.ps1: "Output files" only if the library has more
+    // The fields of Merge Library, in the order of the questions of Merger.ps1: "Output files" only if the library has more
     // than one top-level folder; HDR is not asked (always tone mapped to 8-bit, Lossless keeps it); the audio questions only
     // if a video has audio (Target size: Opus 64k mono or 96k stereo, not asked); Subtitles only if subtitles were found
     fn merge_fields(&self) -> Vec<Field> {
@@ -493,6 +599,9 @@ impl App {
             fields.push(Field::TargetMb);
         }
         fields.push(Field::Preset);
+        if self.size_above_1080p().is_some() {
+            fields.push(Field::Resolution);
+        }
         fields.push(Field::Fps);
         if !self.is_lossless() && form::FPS_CHOICES[self.fps].1.starts_with("vfr") {
             fields.push(Field::VfrType);
@@ -525,7 +634,8 @@ impl App {
             }
             Field::MergeMode => self.merge_mode_choices().iter().find(|choice| choice.1 == self.merge_mode_key()).map(|choice| choice.0).unwrap_or("").to_string(),
             Field::TargetMb => {
-                if self.target_mb.is_empty() { "(Enter: type the size of each output file in MB, e.g. 180)".to_string() } else { format!("{} (each output file)", self.target_mb) }
+                let each = if self.is_merge() { "each" } else { "the" };
+                if self.target_mb.is_empty() { format!("(Enter: type the size of {} output file in MB, e.g. 180)", each) } else { format!("{} ({} output file)", self.target_mb, each) }
             }
             Field::Subtitles => form::MERGE_SUBTITLE_CHOICES[self.subtitles].0.to_string(),
             Field::Input => {
@@ -541,12 +651,17 @@ impl App {
                 }
             }
             Field::Codec => form::CODEC_CHOICES.iter().find(|choice| choice.1 == self.codec).map(|choice| choice.0).unwrap_or("").to_string(),
+            Field::WhatsappMode => form::WHATSAPP_MODE_CHOICES[self.whatsapp_mode].0.to_string(),
             Field::Ratio => form::ratio_text(self.ratio),
             Field::Quality => self.quality_choices().iter().find(|choice| choice.1 == self.mode_quality()).map(|choice| choice.0).unwrap_or("").to_string(),
             Field::CustomCrf => {
                 if self.custom_crf.is_empty() { format!("(Enter: type 1 to {}, higher value means more compression)", form::max_crf(self.codec)) } else { self.custom_crf.clone() }
             }
             Field::Preset => form::preset_choices(self.codec)[self.preset].0.to_string(),
+            Field::Resolution => {
+                let text = form::RESOLUTION_CHOICES[self.resolution].0;
+                if self.resolution == form::DEFAULT_RESOLUTION { format!("{} {}", self.size_above_1080p().unwrap_or_default(), text) } else { text.to_string() }
+            }
             Field::Hdr => form::hdr_choices(self.codec)[self.hdr].0.to_string(),
             Field::Fps => {
                 if self.is_lossless() { form::LOSSLESS_FPS_CHOICES[self.lossless_fps].0.to_string() } else { form::FPS_CHOICES[self.fps].0.to_string() }
@@ -563,13 +678,91 @@ impl App {
                 let (mono, voice) = self.audio_answers();
                 if key == form::audio_rules(mono, voice, self.allow_untouched()).1 { format!("{} (recommended)", text) } else { text.to_string() }
             }
-            Field::Start => if self.encoding() { "[ Encoding... Esc: cancel ]".to_string() } else { "[ Start ]".to_string() },
+            // drawn as a button (ui::draw_start)
+            Field::Start => String::new(),
         }
     }
 
     // The GPU kind gpu-detect found (nvenc, qsv or vaapi), None if no GPU encoder works or the check still runs
     fn gpu_kind(&self) -> Option<&str> {
         self.gpu_values.get("gpu_kind").map(String::as_str).filter(|kind| !kind.is_empty())
+    }
+
+    // Kind and name of the GPU that encodes the chosen codec: the first GPU, or the second one if only that one can
+    fn gpu_for_codec(&self) -> Option<(String, String)> {
+        let get = |key: &str| self.gpu_values.get(key).cloned().unwrap_or_default();
+        let codec = if self.codec == Codec::Av1 { "gpu_av1" } else { "gpu_hevc" };
+        let gpu = if get(codec) == "yes" { "gpu" } else { "gpu_second" };
+        Some((get(&format!("{}_kind", gpu)), get(&format!("{}_name", gpu)))).filter(|(kind, _)| !kind.is_empty())
+    }
+
+    fn start_gpu_detect(&mut self) {
+        self.gpu_values.clear();
+        match core::start(JobKind::GpuDetect, vec!["gpu-detect".to_string()]) {
+            Ok(job) => self.gpu_job = Some(job),
+            Err(error) => self.add_log(&format!("GPU check did not start: {}", error)),
+        }
+    }
+
+    // FFmpeg 8.1 was chosen in Settings (ffmpeg-use 8.1)
+    pub fn uses_ffmpeg_81(&self) -> bool {
+        self.gpu_values.contains_key("ffmpeg_use")
+    }
+
+    // An NVIDIA GPU is there, but its driver is too old for FFmpeg 9.1: the warning sign next to "settings"
+    pub fn driver_too_old(&self) -> bool {
+        self.gpu_values.contains_key("gpu_note") && !self.uses_ffmpeg_81()
+    }
+
+    pub fn ffmpeg_switching(&self) -> bool {
+        self.ffmpeg_job.is_some()
+    }
+
+    // Rows of the Settings popup: Theme, Borders, Encoder, and FFmpeg only when its version matters for the NVIDIA GPU
+    pub fn settings_rows(&self) -> usize {
+        if self.driver_too_old() || self.uses_ffmpeg_81() || self.ffmpeg_switching() { 4 } else { 3 }
+    }
+
+    // The FFmpeg row of Settings: the version is changed only after a "y"
+    fn ask_switch_ffmpeg(&mut self) {
+        let question = if self.uses_ffmpeg_81() {
+            "Use FFmpeg 9.1 again and delete the 8.1 copy? NVENC then needs NVIDIA driver 610 or newer."
+        } else {
+            "NVENC in FFmpeg 9.1 needs NVIDIA driver 610 or newer. Download FFmpeg 8.1 (about 60 MB) for this app, to use the GPU now?"
+        };
+        self.popup = Popup::Confirm(question.to_string(), ConfirmAction::SwitchFfmpeg);
+    }
+
+    fn switch_ffmpeg(&mut self) {
+        // The jobs start ffmpeg several times, so its folder must not change while one runs
+        // shortcut: jobs of a second copy of the app are not seen, check the job folders if that is ever a problem
+        if self.encoding() || self.ffmpeg_switching() || self.library_scan.is_some() || self.video_check.job.is_some() || self.library_check.job.is_some() {
+            self.add_log("The FFmpeg version cannot be changed while an encode, a check or a download runs. Try again when it is done.");
+            return;
+        }
+        let version = if self.uses_ffmpeg_81() { "9.1" } else { "8.1" };
+        match core::start(JobKind::FfmpegSwitch, vec!["ffmpeg-use".to_string(), version.to_string()]) {
+            Ok(job) => self.ffmpeg_job = Some(job),
+            Err(error) => self.add_log(&error),
+        }
+    }
+
+    // Reads what ffmpeg-use printed; after it the GPU is checked again with the new FFmpeg
+    fn read_ffmpeg_switch_events(&mut self) {
+        let Some(job) = &self.ffmpeg_job else { return };
+        let events: Vec<CoreEvent> = job.events.try_iter().collect();
+        for event in events {
+            match event {
+                CoreEvent::Log(line) => self.add_log(&line),
+                CoreEvent::Value(key, value) => self.on_core_value(&key, &value),
+                CoreEvent::Finished(code) => {
+                    self.ffmpeg_job = None;
+                    if code == Some(0) {
+                        self.start_gpu_detect();
+                    }
+                }
+            }
+        }
     }
 
     // Reads what gpu-detect printed; at its end the log says which GPU encoder is used
@@ -589,24 +782,28 @@ impl App {
                         Some(kind) => format!("GPU: {} ({}: HEVC {}, AV1 {}).", get("gpu_name"), gpu_kind_text(kind), get("gpu_hevc"), get("gpu_av1")),
                         None => "GPU: no GPU encoder works (NVENC, QSV and VAAPI test encodes), the video is encoded on the CPU.".to_string(),
                     };
-                    if let Some(note) = self.gpu_values.get("gpu_note").cloned() {
-                        self.add_log(&format!("GPU: {}", note));
+                    let second = self.gpu_values.get("gpu_second_kind").map(|kind| {
+                        let codec = if get("gpu_av1") == "yes" { "HEVC" } else { "AV1" };
+                        format!("GPU: {} ({}) is used for {}.", get("gpu_second_name"), gpu_kind_text(kind), codec)
+                    });
+                    let note = self.gpu_values.get("gpu_note").map(|note| format!("GPU: {}", note));
+                    for line in [note, Some(text), second].into_iter().flatten() {
+                        self.add_log(&line);
                     }
-                    self.add_log(&text);
                 }
             }
         }
     }
 
     // GPU or CPU for the current choices, and the text shown beside the form (same rules as the Windows window):
-    // CPU for every 2-pass, Lossless, "CPU only" in Settings, no GPU encoder for the codec, and video the GPU does not decode
+    // CPU for every 2-pass, Lossless, "CPU only" in Settings and no GPU encoder for the codec
     fn encoder_choice(&self) -> (bool, String) {
         let cpu = format!("CPU ({})", if self.codec == Codec::Av1 && !self.is_lossless() { "libsvtav1" } else { "libx265" });
         if self.gpu_job.is_some() {
             return (false, format!("{}: looking for a GPU (test encodes)...", cpu));
         }
-        if self.is_whatsapp() {
-            return (false, format!("{}: 2-pass encoding runs on the CPU only (only 2-pass hits the 180MB target exactly).", cpu));
+        if self.is_whatsapp_two_pass() {
+            return (false, format!("{}: 2-pass encoding runs on the CPU only (only 2-pass hits the {} target exactly).", cpu, self.size_target_text()));
         }
         if self.is_merge() && self.merge_mode_key() == "target-size" {
             return (false, format!("{}: 2-pass encoding runs on the CPU only (only 2-pass hits the target size exactly).", cpu));
@@ -617,39 +814,39 @@ impl App {
         if self.encoder_mode == 1 {
             return (false, format!("{}: 'CPU only' is selected in settings.", cpu));
         }
-        let Some(kind) = self.gpu_kind() else {
+        if self.gpu_kind().is_none() && self.driver_too_old() {
+            return (false, format!("{}: the NVIDIA driver is too old for FFmpeg 9.1. FFmpeg 8.1 can use this GPU, see settings (s).", cpu));
+        }
+        if self.gpu_kind().is_none() {
             return (false, format!("{}: no GPU encoder works (NVENC, QSV and VAAPI test encodes).", cpu));
-        };
-        let get = |key: &str| self.gpu_values.get(key).cloned().unwrap_or_default();
+        }
         let (codec, codec_text) = if self.codec == Codec::Av1 { ("av1", "AV1") } else { ("hevc", "HEVC") };
-        if get(&format!("gpu_{}", codec)) != "yes" {
-            return (false, format!("{}: {} cannot encode {}.", cpu, get("gpu_name"), codec_text));
-        }
-        if !self.is_merge() {
-            if let Some(values) = &self.video {
-                let video_codec = values.get("video_codec").cloned().unwrap_or_default();
-                if !GPU_DECODE_CODECS.contains(&video_codec.as_str()) {
-                    return (false, format!("{}: GPU decoding is only used for H.264, HEVC, MPEG-2, VP9 and AV1 video. This video is {}.", cpu, video_codec));
-                }
-            }
-        }
+        let Some((kind, name)) = self.gpu_for_codec() else {
+            return (false, format!("{}: {} cannot encode {}.", cpu, self.gpu_values.get("gpu_name").cloned().unwrap_or_default(), codec_text));
+        };
+        let video_codec = self.video.as_ref().and_then(|values| values.get("video_codec")).cloned().unwrap_or_default();
+        let way = if self.video.is_some() && !gpu_decodes(&kind, &video_codec) {
+            format!("the CPU decodes the {} video", video_codec)
+        } else {
+            format!("full {} transcode", gpu_kind_text(&kind))
+        };
         let encoder = format!("{}_{}", codec, kind);
-        let text = if self.tab == 3 {
-            format!("Speed-up: {} ({}), with fallback to {}. 2-pass to 180MB (if needed): {}.", get("gpu_name"), encoder, cpu, cpu)
+        let text = if self.is_whatsapp_detailed() {
+            format!("Speed-up: {} ({}), with fallback to {}. 2-pass to 180MB (if needed): {}.", name, encoder, cpu, cpu)
         } else if self.is_merge() {
             format!(
-                "GPU: {} ({}, full {} transcode), with fallback to {}. A file with videos of other sizes, rotated video or a codec the GPU does not decode is made on the CPU (the Log shows which).",
-                get("gpu_name"), encoder, gpu_kind_text(kind), cpu
+                "GPU: {} ({}, full {} transcode), with fallback to {}. Videos of another size, rotated video and codecs the GPU does not decode are decoded on the CPU (the Log shows which).",
+                name, encoder, gpu_kind_text(&kind), cpu
             )
         } else {
-            format!("GPU: {} ({}, full {} transcode), with fallback to {}.", get("gpu_name"), encoder, gpu_kind_text(kind), cpu)
+            format!("GPU: {} ({}, {}), with fallback to {}.", name, encoder, way, cpu)
         };
         (true, text)
     }
 
-    // "" on the WhatsApp tab: its note already says that it runs on the CPU only
+    // "" for the WhatsApp 2-pass modes: their note already says that it runs on the CPU only
     pub fn encoder_text(&self) -> String {
-        if self.is_whatsapp() {
+        if self.is_whatsapp_two_pass() {
             return String::new();
         }
         self.encoder_choice().1
@@ -694,16 +891,16 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => self.ask_quit(),
-            KeyCode::Char('t') => self.toggle_theme(),
+            KeyCode::Char('t') => self.theme = (self.theme + 1) % THEMES.len(),
             KeyCode::Char('s') => self.popup = Popup::Settings(0),
             KeyCode::Char('?') | KeyCode::F(1) => self.popup = Popup::Help,
-            KeyCode::Char(digit @ '1'..='5') => self.tab = digit as usize - '1' as usize,
+            KeyCode::Char(digit @ '1'..='4') => self.tab = digit as usize - '1' as usize,
             KeyCode::Tab => self.tab = (self.tab + 1) % TAB_TITLES.len(),
             KeyCode::BackTab => self.tab = (self.tab + TAB_TITLES.len() - 1) % TAB_TITLES.len(),
             KeyCode::PageUp => self.log_scroll = (self.log_scroll + 5).min(self.log.len()),
             KeyCode::PageDown => self.log_scroll = self.log_scroll.saturating_sub(5),
             KeyCode::Esc if self.encoding() => {
-                self.popup = Popup::Confirm("Cancel the encode? The unfinished output file is deleted. (y/N)".to_string(), ConfirmAction::CancelEncode)
+                self.popup = Popup::Confirm("Cancel the encode? The unfinished output file is deleted.".to_string(), ConfirmAction::CancelEncode)
             }
             _ => self.on_form_key(key),
         }
@@ -711,8 +908,8 @@ impl App {
 
     // ===== mouse =====
 
-    // Left click selects; a click on the selected line does what Enter does (next choice, browse, Start);
-    // right click on the selected choice: previous choice; wheel: move in the form, the browser or the log under the pointer
+    // A click on a button presses its key. Else: left click selects; a click on the selected line does what Enter does (next
+    // choice, browse, Start); right click on the selected choice: previous choice; wheel: move in the form, the browser or the log under the pointer
     pub fn on_mouse(&mut self, mouse: MouseEvent) {
         let screen = self.screen.get();
         let at = Position::new(mouse.column, mouse.row);
@@ -722,6 +919,15 @@ impl App {
             MouseEventKind::Down(_) => 0,
             _ => return,
         };
+        let button = self.buttons.borrow().iter().find(|(area, _)| area.contains(at)).map(|(_, code)| *code);
+        if let (Some(code), 0) = (button, step) {
+            // while typing, Enter and Esc belong to the text; any other button keeps the typed text first
+            if self.editing.is_some() && !matches!(code, KeyCode::Enter | KeyCode::Esc) {
+                self.on_edit_key(KeyEvent::from(KeyCode::Enter));
+            }
+            self.on_key(KeyEvent::from(code));
+            return;
+        }
         if !matches!(self.popup, Popup::None) {
             self.on_popup_mouse(at, step, screen);
             return;
@@ -742,26 +948,35 @@ impl App {
             self.tab = tab;
             return;
         }
+        if screen.start.contains(at) {
+            // one click starts; while an encode runs the button is "Cancel"
+            if !self.encoding() {
+                self.focus = Field::Start;
+            }
+            self.on_key(KeyEvent::from(if self.encoding() { KeyCode::Esc } else { KeyCode::Enter }));
+            return;
+        }
         if !screen.form.contains(at) {
             return;
         }
+        let row = (at.y - screen.form.y) as usize;
         let fields = self.visible_fields();
-        let Some(&field) = fields.get(screen.form_offset + (at.y - screen.form.y) as usize) else { return };
-        // Start is a button: one click; the other fields: the first click only selects
-        if field != self.focus && field != Field::Start {
+        let Some(&field) = fields.get(screen.form_offset + row).filter(|_| row < screen.form_rows) else { return };
+        // the first click only selects
+        if field != self.focus {
             self.focus = field;
             return;
         }
-        self.focus = field;
         match field {
             Field::Input | Field::Library | Field::Output => self.on_form_key(KeyEvent::from(KeyCode::Char('b'))),
-            Field::CustomCrf | Field::TargetMb | Field::Start => self.on_form_key(KeyEvent::from(KeyCode::Enter)),
+            Field::CustomCrf | Field::TargetMb => self.on_form_key(KeyEvent::from(KeyCode::Enter)),
             _ => self.change_choice(if mouse.kind == MouseEventKind::Down(MouseButton::Right) { -1 } else { 1 }),
         }
     }
 
     // Browser and settings: click an entry to select it, click it again to open / choose / change it; a click outside closes
     fn on_popup_mouse(&mut self, at: Position, step: isize, screen: ScreenAreas) {
+        let settings_rows = self.settings_rows();
         let inside = screen.popup.contains(at);
         let row = if screen.popup_list.contains(at) { Some(screen.popup_offset + (at.y - screen.popup_list.y) as usize) } else { None };
         match &mut self.popup {
@@ -784,7 +999,7 @@ impl App {
                 }
                 if !inside {
                     self.popup = Popup::None;
-                } else if let Some(row) = row.filter(|row| *row < SETTINGS_ROWS) {
+                } else if let Some(row) = row.filter(|row| *row < settings_rows) {
                     if row == *selected {
                         self.on_popup_key(KeyEvent::from(KeyCode::Enter));
                     } else {
@@ -792,7 +1007,7 @@ impl App {
                     }
                 }
             }
-            // a yes/no question is answered with the keyboard only (y / n), so a stray click cannot cancel an encode
+            // a yes/no question is answered with its buttons or y / n, a click beside them does nothing
             Popup::Confirm(..) => {}
             Popup::Help => {
                 if step == 0 {
@@ -870,6 +1085,7 @@ impl App {
                 }
             }
             Field::Ratio => self.ratio = turn(self.ratio, form::RATIO_CHOICES.len()),
+            Field::WhatsappMode => self.whatsapp_mode = turn(self.whatsapp_mode, form::WHATSAPP_MODE_CHOICES.len()),
             Field::PerFolder => self.per_folder = turn(self.per_folder, 2),
             Field::MergeMode => {
                 let choices = self.merge_mode_choices();
@@ -884,6 +1100,7 @@ impl App {
                 self.quality = choices[turn(index, choices.len())].1;
             }
             Field::Preset => self.preset = turn(self.preset, 2),
+            Field::Resolution => self.resolution = turn(self.resolution, form::RESOLUTION_CHOICES.len()),
             Field::Hdr => self.hdr = turn(self.hdr, 2),
             Field::Fps => {
                 if self.is_lossless() {
@@ -954,7 +1171,7 @@ impl App {
         }
     }
 
-    // ===== Merge library: the library folder =====
+    // ===== Merge Library: the library folder =====
 
     // A new library: merge-scan reads every video (one ffprobe each) in the background; the left/right check of all videos
     // with audio starts when it is done
@@ -1045,7 +1262,7 @@ impl App {
         format!("Subtitles found: {}", labels.join(", "))
     }
 
-    // First line of the side panel in Merge library
+    // First line of the side panel in Merge Library
     pub fn library_summary(&self) -> String {
         if self.library.is_empty() {
             return "No library chosen".to_string();
@@ -1065,7 +1282,7 @@ impl App {
         format!("{}, {} in total", video_count_text(self.library_videos.len()), format_duration(total as f64 / 1e6))
     }
 
-    // The notes of Merge library under the library info
+    // The notes of Merge Library under the library info
     fn merge_notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if !self.library_ready() {
@@ -1130,6 +1347,7 @@ impl App {
     }
 
     fn on_popup_key(&mut self, key: KeyEvent) {
+        let settings_rows = self.settings_rows();
         match &mut self.popup {
             Popup::Picker(picker) => match key.code {
                 KeyCode::Up => picker.move_by(-1),
@@ -1154,16 +1372,20 @@ impl App {
                 _ => {}
             },
             Popup::Settings(row) => match key.code {
-                KeyCode::Up => *row = (*row + SETTINGS_ROWS - 1) % SETTINGS_ROWS,
-                KeyCode::Down => *row = (*row + 1) % SETTINGS_ROWS,
-                KeyCode::Left | KeyCode::Right | KeyCode::Enter => match *row {
-                    0 => self.toggle_theme(),
-                    1 => {
-                        self.border_mode = (self.border_mode + 1) % BORDER_CHOICES.len();
-                        self.apply_border_mode();
+                KeyCode::Up => *row = (*row + settings_rows - 1) % settings_rows,
+                KeyCode::Down => *row = (*row + 1) % settings_rows,
+                KeyCode::Left | KeyCode::Right | KeyCode::Enter => {
+                    let turn = |index: usize, count: usize| if key.code == KeyCode::Left { (index + count - 1) % count } else { (index + 1) % count };
+                    match *row {
+                        0 => self.theme = turn(self.theme, THEMES.len()),
+                        1 => {
+                            self.border_mode = turn(self.border_mode, BORDER_CHOICES.len());
+                            self.apply_border_mode();
+                        }
+                        2 => self.encoder_mode = turn(self.encoder_mode, ENCODER_CHOICES.len()),
+                        _ => self.ask_switch_ffmpeg(),
                     }
-                    _ => self.encoder_mode = (self.encoder_mode + 1) % ENCODER_CHOICES.len(),
-                },
+                }
                 KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q') => self.popup = Popup::None,
                 _ => {}
             },
@@ -1179,13 +1401,9 @@ impl App {
         }
     }
 
-    fn toggle_theme(&mut self) {
-        self.theme = if self.theme == ThemeKind::Dark { ThemeKind::Light } else { ThemeKind::Dark };
-    }
-
     fn ask_quit(&mut self) {
         if self.encoding() {
-            self.popup = Popup::Confirm("An encode is running. Cancel it and quit? (y/N)".to_string(), ConfirmAction::CancelAndQuit);
+            self.popup = Popup::Confirm("An encode is running. Cancel it and quit?".to_string(), ConfirmAction::CancelAndQuit);
         } else {
             self.should_quit = true;
         }
@@ -1195,6 +1413,7 @@ impl App {
         match action {
             ConfirmAction::StartLosslessEncode => self.start_job(JobKind::Encode),
             ConfirmAction::CancelEncode => self.cancel_job(),
+            ConfirmAction::SwitchFfmpeg => self.switch_ffmpeg(),
             ConfirmAction::CancelAndQuit => {
                 self.quit_after_job = true;
                 self.cancel_job();
@@ -1204,7 +1423,7 @@ impl App {
 
     // ===== running the backend =====
 
-    // The options of "hevc-core.sh merge" for the Merge library tab (see the header of hevc-core.sh)
+    // The options of "hevc-core.sh merge" for the Merge Library tab (see the header of hevc-core.sh)
     fn merge_options(&self) -> Result<Vec<String>, String> {
         let mode = self.merge_mode_key();
         let mut options = vec!["--mode".to_string(), mode.to_string()];
@@ -1228,19 +1447,15 @@ impl App {
             options.extend(["--quality".to_string(), quality]);
         }
         if mode == "target-size" {
-            match self.target_mb.parse::<u64>() {
-                Ok(value) if value >= 1 => options.extend(["--target-mb".to_string(), value.to_string()]),
-                _ => return Err("Target size: please enter a whole number of MB, e.g. 180 or 2000.".to_string()),
-            }
+            options.extend(["--target-mb".to_string(), self.target_size_mb()?.to_string()]);
         }
+        options.extend(["--resolution".to_string(), form::RESOLUTION_CHOICES[self.resolution].1.to_string()]);
         options.extend(["--preset".to_string(), form::preset_choices(self.codec)[self.preset].1.to_string()]);
         let fps = if self.is_lossless() { form::LOSSLESS_FPS_CHOICES[self.lossless_fps].1 } else { form::FPS_CHOICES[self.fps].1 };
         options.extend(["--fps".to_string(), fps.to_string()]);
         options.extend(["--vfr-type".to_string(), form::VFR_TYPE_CHOICES[self.vfr_type].1.to_string()]);
         if self.with_audio() && mode == "target-size" {
-            // Opus 64k mono when left and right are the same (or all videos are mono), else Opus 96k stereo; not asked
-            let same = self.audio_check_value("same_left_right") == "yes" || self.audio_check_value("all_mono") == "yes";
-            options.extend(["--audio".to_string(), "opus-96".to_string(), "--mono".to_string(), if same { "yes" } else { "no" }.to_string()]);
+            options.extend(["--audio".to_string(), "opus-96".to_string(), "--mono".to_string(), if self.size_target_mono() { "yes" } else { "no" }.to_string()]);
         } else if self.with_audio() {
             options.extend(["--audio".to_string(), self.selected_audio_key().to_string()]);
             options.extend(["--mono".to_string(), if self.audio_answers().0 { "yes" } else { "no" }.to_string()]);
@@ -1253,8 +1468,8 @@ impl App {
         if !self.output_folder.is_empty() {
             options.extend(["--output-dir".to_string(), self.output_folder.clone()]);
         }
-        if self.encoder_choice().0 {
-            options.extend(["--gpu".to_string(), self.gpu_kind().unwrap_or_default().to_string()]);
+        if let (true, Some((kind, _))) = (self.encoder_choice().0, self.gpu_for_codec()) {
+            options.extend(["--gpu".to_string(), kind]);
         }
         Ok(options)
     }
@@ -1265,13 +1480,20 @@ impl App {
             return self.merge_options();
         }
         let mut options = vec!["--mode".to_string(), TAB_MODES[self.tab].to_string()];
+        if self.tab == 2 {
+            options.extend(["--whatsapp-mode".to_string(), form::WHATSAPP_MODE_CHOICES[self.whatsapp_mode].1.to_string()]);
+        }
+        if self.is_whatsapp_size() {
+            options.extend(["--target-mb".to_string(), self.target_size_mb()?.to_string()]);
+        }
+        options.extend(["--resolution".to_string(), form::RESOLUTION_CHOICES[self.resolution].1.to_string()]);
         if self.is_speed_up() {
             options.extend(["--ratio".to_string(), form::RATIO_CHOICES[self.ratio].to_string()]);
         }
         options.push("--codec".to_string());
         options.push(if self.codec == Codec::Av1 { "av1" } else { "hevc" }.to_string());
-        // WhatsApp: no quality, the 180 MB math decides the bitrate
-        if !self.is_whatsapp() {
+        // WhatsApp 2-pass: no quality, the size math decides the bitrate
+        if !self.is_whatsapp_two_pass() {
             let quality = match self.mode_quality() {
                 Quality::Good => "good".to_string(),
                 Quality::Normal => "normal".to_string(),
@@ -1292,11 +1514,9 @@ impl App {
         options.extend(["--fps".to_string(), fps.to_string()]);
         options.extend(["--vfr-type".to_string(), form::VFR_TYPE_CHOICES[self.vfr_type].1.to_string()]);
         options.extend(["--hdr".to_string(), form::hdr_choices(self.codec)[self.hdr].1.to_string()]);
-        if self.is_whatsapp() && self.with_audio() {
-            // Opus 64k mono when left and right are the same (or the source is mono), else Opus 96k stereo; no question
-            let same = self.audio_check_value("same_left_right") == "yes" || self.audio_check_value("all_mono") == "yes";
+        if self.is_whatsapp_two_pass() && self.with_audio() {
             options.extend(["--audio".to_string(), "opus-96".to_string()]);
-            options.extend(["--mono".to_string(), if same { "yes" } else { "no" }.to_string()]);
+            options.extend(["--mono".to_string(), if self.size_target_mono() { "yes" } else { "no" }.to_string()]);
         } else if self.with_audio() {
             options.extend(["--audio".to_string(), self.selected_audio_key().to_string()]);
             options.extend(["--mono".to_string(), if self.audio_answers().0 { "yes" } else { "no" }.to_string()]);
@@ -1306,8 +1526,8 @@ impl App {
         if !self.output_folder.is_empty() {
             options.extend(["--output-dir".to_string(), self.output_folder.clone()]);
         }
-        if self.encoder_choice().0 {
-            options.extend(["--gpu".to_string(), self.gpu_kind().unwrap_or_default().to_string()]);
+        if let (true, Some((kind, _))) = (self.encoder_choice().0, self.gpu_for_codec()) {
+            options.extend(["--gpu".to_string(), kind]);
         }
         Ok(options)
     }
@@ -1393,6 +1613,7 @@ impl App {
         self.read_audio_check_events();
         self.read_library_scan_events();
         self.read_gpu_detect_events();
+        self.read_ffmpeg_switch_events();
         let Some(job) = &self.job else { return };
         let kind = job.kind;
         let events: Vec<CoreEvent> = job.events.try_iter().collect();
@@ -1426,10 +1647,13 @@ impl App {
         let Some(found) = jobs.iter().rev().find(|job| job.running).or_else(|| jobs.first()) else { return };
         let arguments = found.arguments.clone();
         self.tab = if arguments.first().map(String::as_str) == Some("merge") {
-            4
+            3
         } else {
-            let mode = arguments.iter().position(|argument| argument == "--mode").and_then(|index| arguments.get(index + 1));
-            mode.and_then(|mode| TAB_MODES.iter().position(|tab_mode| tab_mode == mode)).unwrap_or(0)
+            let value = |option: &str| arguments.iter().position(|argument| argument == option).and_then(|index| arguments.get(index + 1));
+            if let Some(mode) = value("--whatsapp-mode") {
+                self.whatsapp_mode = form::WHATSAPP_MODE_CHOICES.iter().position(|choice| choice.1 == mode).unwrap_or(0);
+            }
+            value("--mode").and_then(|mode| TAB_MODES.iter().position(|tab_mode| tab_mode == mode)).unwrap_or(0)
         };
         let command = format!("hevc-core.sh {}", arguments.join(" "));
         if found.running {
@@ -1454,7 +1678,7 @@ impl App {
                 }
             }
             "merge_left_s" => self.merge_left = value.parse().ok().map(|seconds| (seconds, Instant::now())),
-            // A new ffmpeg run (2-pass: pass 1, pass 2; All in one: speed-up, then maybe the 2-pass): its own progress
+            // A new ffmpeg run (2-pass: pass 1, pass 2; WhatsApp detailed: speed-up, then maybe the 2-pass): its own progress
             "step" => {
                 self.status = format!("Encoding: {}", value);
                 self.progress.out_time_us = 0;
@@ -1480,7 +1704,7 @@ impl App {
             if get("larger_than_input") == "unknown" {
                 self.status = String::new();
                 self.popup = Popup::Confirm(
-                    "Lossless: the size could not be estimated (no test encode worked). Lossless output is often larger than the input. Continue anyway? (y/N)".to_string(),
+                    "Lossless: the size could not be estimated (no test encode worked). Lossless output is often larger than the input. Continue anyway?".to_string(),
                     ConfirmAction::StartLosslessEncode,
                 );
                 return;
@@ -1489,7 +1713,7 @@ impl App {
             if get("larger_than_input") == "yes" {
                 self.status = String::new();
                 self.popup = Popup::Confirm(
-                    "The output size may not be less than the input: lossless keeps every pixel exactly, also the compression artifacts of the input. Continue anyway? (y/N)".to_string(),
+                    "The output size may not be less than the input: lossless keeps every pixel exactly, also the compression artifacts of the input. Continue anyway?".to_string(),
                     ConfirmAction::StartLosslessEncode,
                 );
             } else {
@@ -1600,9 +1824,6 @@ impl AudioCheck {
         get("text")
     }
 }
-
-// Rows of the Settings popup: Theme, Borders, Encoder
-pub const SETTINGS_ROWS: usize = 3;
 
 fn gpu_kind_text(kind: &str) -> &str {
     match kind {

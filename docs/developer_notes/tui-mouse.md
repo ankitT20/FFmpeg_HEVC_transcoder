@@ -28,12 +28,12 @@ flowchart LR
 | Form, selected choice field | next choice | previous choice | move the selected field |
 | Form, selected Video / Output folder | open the file browser | same | move the selected field |
 | Form, selected CRF value | type the value | same | move the selected field |
-| Start | start (one click) | same | - |
+| Start / Cancel button, every other button (top and bottom row, popups) | presses its key (one click) | same | - |
 | Log | - | - | scroll (3 lines) |
 | File browser | select an entry; click the selected one: open the folder / choose; outside: close | same | move 3 entries |
 | Settings | select a row; click the selected one: change it; outside: close | same | - |
 | Help | close | close | - |
-| Yes/no question | nothing (keyboard only, so a stray click cannot cancel an encode) | nothing | nothing |
+| Yes/no question | its Yes / No buttons answer; beside them nothing, so a stray click cannot cancel an encode | same | nothing |
 
 A click while you type in a text field keeps the typed text, like Enter.
 
