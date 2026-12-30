@@ -329,6 +329,37 @@ tab_tests() {
     click_on "Mode           "
     key Right
     expect "WhatsApp: back to Normal" "Normal (2-pass to 180MB)"
+
+    # A video just above 180 MB (zeros at the end of the file): only "Include audio" is asked
+    ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360:r=30:d=4 -f lavfi -i anoisesrc=d=4 -ac 2 -c:v libx264 -c:a aac -b:a 192k "$WORK/above.mp4"
+    truncate -s $((180 * 1024 * 1024 + 10000)) "$WORK/above.mp4"
+    click_on "Video    "
+    key Enter
+    key C-u
+    type_text "$WORK/above.mp4"
+    key Enter
+    expect "audio only: the text" "Re-encoding only the audio (Opus" 20
+    expect "audio only: Include audio is asked" "Include audio  With audio"
+    expect_not "audio only: no Codec" "Codec          "
+    expect_not "audio only: no Preset" "Preset         "
+    expect_not "audio only: no FPS" "FPS            "
+    wait_gone "Start is possible" 60
+    # Codec is selected in tab 1 and hidden in tab 3: the arrow key must not change it
+    key 1
+    click_on "Codec          "
+    key 3
+    key Right
+    key 1
+    expect "a hidden field is not changed by the keys" "Codec          HEVC"
+    key 3
+    expect "audio only: the text again" "Re-encoding only the audio (Opus"
+    click_on "Include audio  "
+    key Right
+    expect "audio only: without audio" "Leaving out the audio gets"
+    key Left
+    click_on "$START_BUTTON"
+    expect "audio only: done" "DONE: output file name is $WORK/above_output.mp4" 60
+    if [ "$(probe v:0 codec_name "$WORK/above_output.mp4"),$(probe a:0 codec_name "$WORK/above_output.mp4")" = "h264,opus" ]; then pass "audio only: video copied, Opus"; else fail "audio only: video copied, Opus"; fi
     key 1
 
     # Resolution: asked only above 1080p

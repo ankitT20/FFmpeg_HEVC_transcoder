@@ -523,6 +523,52 @@ SH
     check "ffmpeg-use 9.1: 8.1 is not chosen any more" "$(home_core gpu-detect | grep -c '^ffmpeg_use=')" "0"
 }
 
+# ---- WhatsApp 180MB, a video just above 180 MB: only the audio is encoded ----
+audio_only_tests() {
+    local limit=$((180 * 1024 * 1024)) kbps result out delta want base
+    base="$WORK/just_above.mp4"
+    ffmpeg -v error -y -f lavfi -i testsrc2=s=640x360:r=30:d=4 -f lavfi -i anoisesrc=d=4 -ac 2 -c:v libx264 -c:a aac -b:a 192k "$WORK/noise.mp4"
+    kbps="$("$CORE" probe "$WORK/noise.mp4" | value_of audio_kbps)"
+    # Zeros at the end of the file make it as large as needed; the new audio is counted with 5% reserve: 96k = 50400 bytes, 64k = 33600 bytes
+    for want in "96:$((kbps * 500 - 50400 - 1000)):96,yes" "64:$((kbps * 500 - 50400 + 1000)):64,yes" "none:$((kbps * 500 - 33600 + 1000)):,yes" \
+        "video:$((kbps * 500 + 1000)):,no" "below 180 MB:-1:,no"; do
+        delta="${want#*:}"; delta="${delta%:*}"
+        cp -- "$WORK/noise.mp4" "$base"
+        truncate -s $((limit + delta)) "$base"
+        result="$("$CORE" probe "$base")"
+        check "audio only, probe: ${want%%:*}" "$(value_of audio_only_kbps <<<"$result"),$(value_of audio_only_none <<<"$result")" "${want##*:}"
+    done
+    truncate -s $((limit + kbps * 500 - 50400 + 1000)) "$base"
+    check "audio only: one command, video copied, Opus 64k stereo" "$("$CORE" encode --mode whatsapp --dry-run "$base" | sed -n 's/^command=.*-c:v/-c:v/p')" \
+        "-c:v copy -c:a libopus -b:a 64k -movflags +faststart $WORK/just_above_output.mp4 "
+    check "audio only: without audio" "$("$CORE" encode --mode whatsapp --audio none --dry-run "$base" | sed -n 's/^command=.*-c:v/-c:v/p')" "-c:v copy -an -movflags +faststart $WORK/just_above_output.mp4 "
+    check "audio only: not in the mode Input File Size" "$("$CORE" encode --mode whatsapp --whatsapp-mode size --target-mb 180 --dry-run "$base" | grep -c '^command=.*libx265')" "2"
+    check "audio only: not in Reduce File Size" "$("$CORE" encode --dry-run "$base" | grep -c '^command=.*libx265')" "1"
+
+    # An ffmpeg that cannot copy the video: the 2-pass makes the output
+    mkdir -p "$WORK/nocopy"
+    ln -sf "$(command -v ffprobe)" "$WORK/nocopy/ffprobe"
+    printf '#!/usr/bin/env bash\ncase " $* " in *" -c:v copy "*) exit 1 ;; esac\nexec %q "$@"\n' "$(command -v ffmpeg)" > "$WORK/nocopy/ffmpeg"
+    chmod +x "$WORK/nocopy/ffmpeg"
+    result="$(HEVC_FFMPEG_DIR="$WORK/nocopy" "$CORE" encode --mode whatsapp --preset medium "$base" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "audio only fails: the 2-pass runs" "$(value_of result <<<"$result"),$(grep -c '^step=' <<<"$result"),$(probe_stream v:0 codec_name "$out")" "done,3,hevc"
+    rm -f -- "$out" "$base"
+
+    # A real one: HEVC, 3:02, about 181 MB, AAC 130k (filler data gives the exact bitrate)
+    ffmpeg -v error -y -f lavfi -i testsrc2=s=320x180:r=30:d=182 -f lavfi -i anoisesrc=d=182:a=0.3 -ac 2 -c:v libx265 -preset ultrafast -b:v 8210k -maxrate 8210k -bufsize 8210k \
+        -x265-params log-level=error:strict-cbr=1:filler=1:nal-hrd=cbr:hrd=1 -c:a aac -b:a 130k "$base"
+    if [ "$(stat -c %s "$base")" -lt $((limit + 900000)) ]; then truncate -s 190002000 "$base"; fi
+    echo "   test video: $(stat -c %s "$base") bytes, audio $("$CORE" probe "$base" | value_of audio_kbps)k"
+    result="$("$CORE" encode --mode whatsapp "$base" 2>/dev/null)"
+    out="$(value_of output <<<"$result")"
+    check "audio only, 181 MB HEVC: done, Opus 64k" "$(value_of result <<<"$result"),$(grep -c '^step=Audio only' <<<"$result"),$(grep -c 'libopus -b:a 64k' <<<"$result")" "done,1,1"
+    check "audio only, 181 MB HEVC: hvc1, opus" "$(probe_stream v:0 codec_name,codec_tag_string "$out"),$(probe_stream a:0 codec_name,channels "$out")" "hevc,hvc1,opus,2"
+    [ "$(stat -c %s "$out")" -lt "$limit" ] && pass "audio only, 181 MB HEVC: under 180 MB ($(stat -c %s "$out") bytes)" || fail "audio only: $(stat -c %s "$out") bytes"
+    check "audio only: the video frames are the same" "$(ffmpeg -v error -i "$out" -map 0:v -c copy -f md5 -)" "$(ffmpeg -v error -i "$base" -map 0:v -c copy -tag:v hvc1 -f md5 -)"
+    rm -f -- "$out" "$base"
+}
+
 make_test_videos
 dry_run_tests
 mode_dry_run_tests
@@ -533,6 +579,7 @@ gpu_choice_tests
 real_encode_tests
 mode_encode_tests
 gpu_tests
+audio_only_tests
 ffmpeg_use_tests
 echo "failures: $FAILURES"
 [ "$FAILURES" -eq 0 ]

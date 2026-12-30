@@ -25,7 +25,7 @@ Reduce the file size · speed up video and audio · make a video of exactly 180 
 
 - 📉 **Reduce File Size**: Good, Normal or Low quality (HEVC: CRF 28 / 32 / 35), a custom CRF, or lossless.
 - ⏩ **Reduce with Speed Up**: 1.25x to 20x, video and audio together.
-- 📱 **WhatsApp 180MB**: the largest video WhatsApp sends without "send as document". Normal: a 2-pass encode to exactly 180 MB. Detailed: speed up first, then 180 MB if the sped-up video is still larger. **Input File Size**: type any size in MB, the app calculates the bitrate.
+- 📱 **WhatsApp 180MB**: the largest video WhatsApp sends without "send as document". Normal: a 2-pass encode to exactly 180 MB; if the video is just above 180 MB and a smaller audio is enough, only the audio is re-encoded. Detailed: speed up first, then 180 MB if the sped-up video is still larger. **Input File Size**: type any size in MB, the app calculates the bitrate.
 - 📚 **Merge Library**: a whole folder of videos (also nested folders) into one file, with a chapter for every video and all subtitles. Stops and continues where it stopped, and shows the total time left.
 - 📐 **Resolution**: a video above 1080p (4K, 1440p, ...) is made 1080p by default, on the GPU when the GPU decodes it, or keeps its size.
 - 🆕 **HEVC or AV1** (AV01) in every tab of the window and the Linux app, see [AV1](#-av1).
@@ -107,7 +107,7 @@ curl -fsSL https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/mai
 |---|---|---|
 | 📉 Reduce File Size (1) | HEVC or AV1 at the chosen quality (CRF), or lossless (HEVC) | GPU with CPU fallback. Lossless: CPU |
 | ⏩ Reduce with Speed Up (3) | Video and audio sped up by the ratio | GPU with CPU fallback |
-| 📱 WhatsApp 180MB, mode Normal (2) | 2-pass encode to exactly 180 MB | CPU only (only 2-pass hits the size exactly) |
+| 📱 WhatsApp 180MB, mode Normal (2) | 2-pass encode to exactly 180 MB; just above 180 MB: [only the audio](#-how-it-works), if that is enough | CPU only (only 2-pass hits the size exactly) |
 | 📱 WhatsApp 180MB, mode Detailed (4, "All in one") | Speed up with the quality and audio you choose, then a 2-pass encode to 180 MB if the sped-up video is over 180 MB | Speed up: GPU with CPU fallback. 2-pass: CPU |
 | 📱 WhatsApp 180MB, mode Input File Size (window and Linux only) | 2-pass encode to exactly the size you type in MB. The calculated video bitrate is shown before Start | CPU only |
 | 📚 Merge Library | A folder of videos merged into one file (or one per top-level folder), see [Merge a library](#-merge-a-library) | GPU with CPU fallback. 2-pass and Lossless: CPU |
@@ -382,6 +382,9 @@ Into the output folder (text mode: the current folder), never into the system te
 <summary>📱 WhatsApp 180MB (2-pass)</summary>
 
 - Video bitrate = 1440000 / duration in seconds (kbit/s), minus the audio: 64 (Opus 64k mono) or 96 (Opus 96k stereo). Pass 1 writes only the x265 statistics files, pass 2 writes the video.
+- Just above 180 MB (Normal mode): if a smaller audio alone gets the file under 180 MB, the video is copied and only the audio is re-encoded. This takes seconds and the video keeps its quality. Then only "Include audio" is asked. The audio is Opus 96k if that is enough, else Opus 64k (64k mono if left and right are the same). Example: 181.2 MB, 3:02, AAC 130k: Opus 96k would give about 180.4 MB, so Opus 64k is used. Here 180 MB = 180 x 1024 x 1024 bytes, the MB that Windows shows.
+  - Only for 4:2:0 video in H.264 (8-bit), HEVC or AV1, and if the bitrate of the audio is known.
+  - If the result is still not under 180 MB, the 2-pass encode runs. To encode the video anyway, choose Input File Size.
 - Input File Size: the same math for your size, video bitrate = MB x 8000 / duration in seconds, minus the audio (1 MB = 1,000,000 bytes). If the size is too small for the length of the video, the smallest possible size is shown. A video with little movement can come out smaller than the target.
 - Detailed (text mode: All in one) writes the sped-up video to `temp.mp4` in the output folder (never the system temp folder) and deletes it at the end.
 

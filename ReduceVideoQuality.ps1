@@ -424,6 +424,67 @@ function Get-SizeTargetAudio {
     return $audio
 }
 
+# Can the audio alone bring a video of 180MB or more under 180MB (the WhatsApp limit)? Then the video is copied, not encoded.
+# Returns 96 or 64 = the Opus bitrate (the highest that fits), 0 = it fits without audio (withAudio = $false), -1 = the video must be encoded
+#   Only for video that phones play from MP4 as it is: 8-bit H.264, HEVC and AV1 (also 10-bit), all 4:2:0.
+#   Size = the file without its audio + the new audio with 5% reserve (Opus bitrates are an average, and MP4 needs some bytes)
+function Get-AudioOnlyKbps {
+    param (
+        [long]$sizeBytes,
+        [double]$seconds,
+        [string]$videoCodec,
+        [string]$pixelFormat,
+        [int]$audioKbps,
+        [bool]$withAudio
+    )
+    $playable = "$videoCodec $pixelFormat" -in @("h264 yuv420p", "h264 yuvj420p", "hevc yuv420p", "hevc yuvj420p", "hevc yuv420p10le", "av1 yuv420p", "av1 yuv420p10le")
+    if ($sizeBytes -lt 180MB -or -not $playable -or $audioKbps -le 0) {
+        return -1
+    }
+    $restBytes = $sizeBytes - $audioKbps * 125 * $seconds
+    $choices = @(0)
+    if ($withAudio) {
+        $choices = @(96, 64)
+    }
+    foreach ($kbps in $choices) {
+        if ($restBytes + $kbps * 1.05 * 125 * $seconds -lt 180MB) {
+            return $kbps
+        }
+    }
+    return -1
+}
+
+# The message for a result of Get-AudioOnlyKbps
+function Get-AudioOnlyText {
+    param (
+        [int]$kbps,
+        [bool]$mono
+    )
+    if ($kbps -eq 0) {
+        $way = "Leaving out the audio"
+    } elseif ($mono) {
+        $way = "Re-encoding only the audio (Opus 64k mono)"
+    } else {
+        $way = "Re-encoding only the audio (Opus $($kbps)k)"
+    }
+    return "$way gets this video under 180MB. No video transcode is needed: the video is copied and keeps its quality, so there are no video options."
+}
+
+# Copies the video, encodes only the audio
+function Get-AudioOnlyCommand {
+    param (
+        [string]$filename,
+        [string]$outputFilename,
+        [string]$videoCodec,
+        [string]$audioArgs
+    )
+    $tagArgs = ""
+    if ($videoCodec -eq "hevc") {
+        $tagArgs = "-tag:v hvc1 "
+    }
+    return "ffmpeg -i `"$filename`" -c:v copy $audioArgs $($tagArgs)-movflags +faststart `"$outputFilename`""
+}
+
 # Left/right check of one file: how alike the left and right channels are, as one number for the whole audio track.
 #   correlation = (M^2 - S^2) / (M^2 + S^2), with M = mid = (L+R)/2 and S = side = (L-R)/2, from the RMS levels of the whole
 #   track (pan makes mid and side, astats measures them). 1 = left and right are the same, 0 = not related, -1 = opposite.
@@ -1280,6 +1341,54 @@ function Reduce-VideoQuality {
     Write-Host "DONE: output file name is " $outputFilename
 }
 
+# Option 2 for a video just above 180MB: if a smaller audio is enough, asks only "Include audio?" and copies the video.
+# Returns $true if the output is made, $false if the video must be encoded (also if this encode fails or stays at 180MB or more)
+function Invoke-AudioOnlyEncode {
+    param (
+        [string]$filename,
+        [string]$outputFilename,
+        $monoCheck
+    )
+    $seconds = 0.0
+    $durationText = ffprobe -v error -show_entries format=duration -of csv=p=0 "$filename" | Select-Object -First 1
+    [void][double]::TryParse([string]$durationText, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$seconds)
+    $videoCodec = Get-VideoCodecName -filename $filename
+    $kbps = Get-AudioOnlyKbps -sizeBytes (Get-Item -LiteralPath $filename).Length -seconds $seconds -videoCodec $videoCodec `
+        -pixelFormat (Get-PixelFormat -filename $filename) -audioKbps (Get-AudioBitrateKbps -filename $filename) -withAudio $true
+    if ($kbps -lt 0) {
+        return $false
+    }
+    Write-Host (Get-AudioOnlyText -kbps $kbps -mono $false)
+    $audioArgs = "-an"
+    if (Get-AudioChoice -filename $filename) {
+        $state = Wait-MonoCheck -check $monoCheck
+        if ($state.Text) {
+            Write-Host $state.Text
+        }
+        $mono = $state.AllMono -or $state.SameLeftRight
+        $choiceKey = "opus-$kbps"
+        if ($mono) {
+            $choiceKey = "opus-64"
+            Write-Host "Audio: Opus 64k mono (left and right are the same)."
+        }
+        $audioArgs = (Get-AudioArgs -filename $filename -choiceKey $choiceKey -mono $mono -channels $state.Channels).Args
+    }
+    $command = Get-AudioOnlyCommand -filename $filename -outputFilename $outputFilename -videoCodec $videoCodec -audioArgs $audioArgs
+    Write-Host "Running command (the video is copied): $command"
+    # Out-Host: the output of ffmpeg must not become the return value
+    Invoke-Expression $command | Out-Host
+    if ($LASTEXITCODE -eq 0 -and (Test-OutputHasVideo -outputFilename $outputFilename) -and (Get-Item -LiteralPath $outputFilename).Length -lt 180MB) {
+        Write-Host "DONE: output file name is " $outputFilename
+        return $true
+    }
+    # Delete the output of this try (the script's own output file, never the input)
+    if (Test-Path -LiteralPath $outputFilename) {
+        Remove-Item -LiteralPath $outputFilename -Force
+    }
+    Write-Host "The audio alone was not enough, the video must be encoded."
+    return $false
+}
+
 function WhatsApp-VideoQuality {
     param (
         [string]$filename,
@@ -1287,6 +1396,9 @@ function WhatsApp-VideoQuality {
         [string]$outputFilename,
         $monoCheck
     )
+    if (Invoke-AudioOnlyEncode -filename $filename -outputFilename $outputFilename -monoCheck $monoCheck) {
+        return
+    }
     $hdrMode = Get-HdrMode -filename $filename
     $preset = Get-Preset -useGpu $false
     $fps = Get-FpsSettings

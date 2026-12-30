@@ -368,6 +368,67 @@ function Get-SizeTargetAudio {
     return $audio
 }
 
+# Can the audio alone bring a video of 180MB or more under 180MB (the WhatsApp limit)? Then the video is copied, not encoded.
+# Returns 96 or 64 = the Opus bitrate (the highest that fits), 0 = it fits without audio (withAudio = $false), -1 = the video must be encoded
+#   Only for video that phones play from MP4 as it is: 8-bit H.264, HEVC and AV1 (also 10-bit), all 4:2:0.
+#   Size = the file without its audio + the new audio with 5% reserve (Opus bitrates are an average, and MP4 needs some bytes)
+function Get-AudioOnlyKbps {
+    param (
+        [long]$sizeBytes,
+        [double]$seconds,
+        [string]$videoCodec,
+        [string]$pixelFormat,
+        [int]$audioKbps,
+        [bool]$withAudio
+    )
+    $playable = "$videoCodec $pixelFormat" -in @("h264 yuv420p", "h264 yuvj420p", "hevc yuv420p", "hevc yuvj420p", "hevc yuv420p10le", "av1 yuv420p", "av1 yuv420p10le")
+    if ($sizeBytes -lt 180MB -or -not $playable -or $audioKbps -le 0) {
+        return -1
+    }
+    $restBytes = $sizeBytes - $audioKbps * 125 * $seconds
+    $choices = @(0)
+    if ($withAudio) {
+        $choices = @(96, 64)
+    }
+    foreach ($kbps in $choices) {
+        if ($restBytes + $kbps * 1.05 * 125 * $seconds -lt 180MB) {
+            return $kbps
+        }
+    }
+    return -1
+}
+
+# The message for a result of Get-AudioOnlyKbps
+function Get-AudioOnlyText {
+    param (
+        [int]$kbps,
+        [bool]$mono
+    )
+    if ($kbps -eq 0) {
+        $way = "Leaving out the audio"
+    } elseif ($mono) {
+        $way = "Re-encoding only the audio (Opus 64k mono)"
+    } else {
+        $way = "Re-encoding only the audio (Opus $($kbps)k)"
+    }
+    return "$way gets this video under 180MB. No video transcode is needed: the video is copied and keeps its quality, so there are no video options."
+}
+
+# Copies the video, encodes only the audio
+function Get-AudioOnlyCommand {
+    param (
+        [string]$filename,
+        [string]$outputFilename,
+        [string]$videoCodec,
+        [string]$audioArgs
+    )
+    $tagArgs = ""
+    if ($videoCodec -eq "hevc") {
+        $tagArgs = "-tag:v hvc1 "
+    }
+    return "ffmpeg -i `"$filename`" -c:v copy $audioArgs $($tagArgs)-movflags +faststart `"$outputFilename`""
+}
+
 # Left/right check of one file: how alike the left and right channels are, as one number for the whole audio track.
 #   correlation = (M^2 - S^2) / (M^2 + S^2), with M = mid = (L+R)/2 and S = side = (L-R)/2, from the RMS levels of the whole
 #   track (pan makes mid and side, astats measures them). 1 = left and right are the same, 0 = not related, -1 = opposite.
@@ -3021,7 +3082,8 @@ function Invoke-TwoPassJob {
 
 # The background work for Start: runs the commands in $request (built by the window, see Get-TranscodeRequest)
 #   Kind "Encode"  = one encode, GPU with CPU fallback (or CPU only)
-#   Kind "TwoPass" = WhatsApp normal, 2-pass to 180MB
+#   Kind "TwoPass" = WhatsApp normal, 2-pass to 180MB; with AudioOnlyCommand the video is copied first with a smaller audio, the
+#                    2-pass runs only if that fails or stays at 180MB or more (TwoPassNotes: its notes; TwoPassError: it is not possible)
 #   Kind "SpeedUpThenTwoPass" = WhatsApp detailed, speed-up, then 2-pass to 180MB if the sped-up video is over 180MB
 #   Codec, CpuEncoder (its name, for the log)
 function Invoke-TranscodeJob {
@@ -3040,7 +3102,23 @@ function Invoke-TranscodeJob {
                 -outputFilename $outputFilename -stepText $request.StepText -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
         }
 
-        if ($request.Kind -eq "TwoPass") {
+        $audioOnlyDone = $false
+        if ($request.AudioOnlyCommand) {
+            $exitCode = Invoke-FfmpegProcess -command $request.AudioOnlyCommand -stepText "Audio only, the video is copied" -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
+            $audioOnlyDone = $sync.CancelRequested -or ($exitCode -eq 0 -and (Test-OutputHasVideo -outputFilename $outputFilename) -and (Get-Item -LiteralPath $outputFilename).Length -lt 180MB)
+            if (-not $audioOnlyDone) {
+                Remove-ScriptOutputFile -path $outputFilename
+                Write-JobLog "The audio alone was not enough (ffmpeg exit code $exitCode, or still not under 180MB): the video is encoded now."
+                if ($request.TwoPassError) {
+                    throw $request.TwoPassError
+                }
+                foreach ($note in $request.TwoPassNotes) {
+                    Write-JobLog $note
+                }
+            }
+        }
+
+        if ($request.Kind -eq "TwoPass" -and -not $audioOnlyDone) {
             Write-JobLog "2-pass encoding on CPU only ($($request.CpuEncoder)): only 2-pass hits the $($request.SizeText) target exactly. This takes longer than a normal encode."
             $exitCode = Invoke-TwoPassJob -pass1Command $request.Pass1Command -pass2Command $request.Pass2Command `
                 -stepText "2-pass to $($request.SizeText)" -totalSeconds $request.TotalSeconds -workingDirectory $workingDirectory
@@ -3789,6 +3867,15 @@ function Test-TargetSizeSelected {
     return ($app.Mode -eq "WhatsApp" -and $app.Ui.WhatsAppModeCombo.SelectedIndex -eq 2)
 }
 
+# Get-AudioOnlyKbps for the chosen video and "Include audio": -1 = the video must be encoded (always, except in WhatsApp Normal)
+function Get-SelectedAudioOnlyKbps {
+    if (-not $app.Input -or (Get-SelectedMode) -ne "WhatsApp" -or (Test-TargetSizeSelected)) {
+        return -1
+    }
+    return (Get-AudioOnlyKbps -sizeBytes $app.Input.SizeBytes -seconds $app.Input.DurationSeconds -videoCodec $app.Input.VideoCodec `
+        -pixelFormat $app.Input.PixelFormat -audioKbps $app.Input.AudioKbps -withAudio ($app.AudioIncludeIndex -eq 0))
+}
+
 # The size in the Target size box, 0 if it is not a whole number of MB (at most 9 digits, so the size math stays exact)
 function Get-TargetMB {
     $text = $app.Ui.TargetBox.Text.Trim()
@@ -3922,6 +4009,9 @@ function Get-EncoderDecision {
     $mode = Get-SelectedMode
     $codec = Get-SelectedCodec
     $cpuText = "CPU ($(Get-VideoEncoderName -useGpu $false -codec $codec))"
+    if ((Get-SelectedAudioOnlyKbps) -ge 0) {
+        return @{ UseGpu = $false; Text = "copied, not encoded again." }
+    }
     if ($mode -eq "WhatsApp") {
         return @{ UseGpu = $false; Text = "$($cpuText): 2-pass encoding runs on the CPU only (only 2-pass hits the $(Get-SizeTargetText) target exactly)." }
     }
@@ -3980,6 +4070,16 @@ function Update-OptionFields {
     } else {
         $ui.ModeDescriptionText.Text = $MODE_DESCRIPTIONS[$mode]
     }
+    $audioOnlyKbps = Get-SelectedAudioOnlyKbps
+    $audioOnly = $audioOnlyKbps -ge 0
+    if ($audioOnly) {
+        $sameOrMono = (Get-AudioAnswers -check $app.MonoCheck -monoIndex 0 -audioTypeIndex 0).SameOrMono
+        $ui.ModeDescriptionText.Text = (Get-AudioOnlyText -kbps $audioOnlyKbps -mono $sameOrMono) + " To encode it anyway, choose the mode Input File Size."
+    }
+    # The video is copied: no video options
+    foreach ($field in @($ui.CodecField, $ui.PresetField, $ui.FpsField)) {
+        Set-Visible $field (-not $audioOnly)
+    }
     Set-Visible $ui.TargetField $targetSizeSelected
     Set-Visible $ui.WhatsAppModeField ($app.Mode -eq "WhatsApp")
 
@@ -4007,7 +4107,7 @@ function Update-OptionFields {
     }
 
     # HDR: only if the video is HDR, not for Lossless (Lossless keeps the source as it is)
-    Set-Visible $ui.HdrField ([bool]($app.Input -and $app.Input.HdrType) -and -not $lossless)
+    Set-Visible $ui.HdrField ([bool]($app.Input -and $app.Input.HdrType) -and -not $lossless -and -not $audioOnly)
     if ($app.Input -and $app.Input.HdrType) {
         $ui.HdrLabel.Text = "The video is detected as HDR ($($app.Input.HdrType))"
     }
@@ -4022,7 +4122,7 @@ function Update-OptionFields {
 
     # Resolution: only for a video above 1080p, not for Lossless
     $above1080p = [bool]($app.Input -and -not $lossless -and (Get-Size1080p -width $app.Input.Width -height $app.Input.Height))
-    Set-Visible $ui.ResolutionField $above1080p
+    Set-Visible $ui.ResolutionField ($above1080p -and -not $audioOnly)
     if ($above1080p) {
         Set-ComboItems -combo $ui.ResolutionCombo -texts (Get-ResolutionTexts -size "$($app.Input.Width)x$($app.Input.Height)") -selectedIndex $ui.ResolutionCombo.SelectedIndex
     }
@@ -4036,7 +4136,7 @@ function Update-OptionFields {
         Set-ComboItems -combo $ui.FpsCombo -texts ($FPS_CHOICES | ForEach-Object { $_.Text }) -selectedIndex $app.FpsIndex
     }
     # VFR type: only for the VFR choices (not for Lossless, its "Max N" removes only exact repeats)
-    $showVfrType = (-not $lossless) -and $FPS_CHOICES[$ui.FpsCombo.SelectedIndex].Vfr
+    $showVfrType = (-not $lossless) -and (-not $audioOnly) -and $FPS_CHOICES[$ui.FpsCombo.SelectedIndex].Vfr
     Set-Visible $ui.VfrTypeField $showVfrType
 
     # Audio
@@ -4061,7 +4161,7 @@ function Update-OptionFields {
     if ($showVfrType) {
         $notes += $VFR_TYPE_CHOICES[$ui.VfrTypeCombo.SelectedIndex].Note
     }
-    if ($mode -eq "WhatsApp" -and $withAudio) {
+    if ($mode -eq "WhatsApp" -and $withAudio -and -not $audioOnly) {
         $notes += "Audio: Opus 64k mono if left and right are the same, otherwise Opus 96k stereo (the $(Get-SizeTargetText) math subtracts the audio bitrate)."
     }
     if ($targetSizeSelected -and $app.Input -and (Get-TargetMB) -gt 0 -and -not $app.WaitingForMonoCheck) {
@@ -4336,6 +4436,24 @@ function Get-TranscodeRequest {
             }
         }
         "WhatsApp" {
+            $audioOnlyKbps = Get-SelectedAudioOnlyKbps
+            if ($audioOnlyKbps -ge 0) {
+                $audioOnlyArgs = "-an"
+                $sameOrMono = $false
+                if ($audioOnlyKbps -gt 0) {
+                    $answers = Get-AudioAnswers -check $app.MonoCheck -monoIndex 0 -audioTypeIndex 0
+                    $sameOrMono = $answers.SameOrMono
+                    $choiceKey = "opus-$audioOnlyKbps"
+                    if ($sameOrMono) {
+                        $choiceKey = "opus-64"
+                    }
+                    $audioOnlyArgs = (Get-AudioArgs -filename $filename -choiceKey $choiceKey -mono $sameOrMono -channels $answers.Channels).Args
+                }
+                $request.AudioOnlyCommand = Get-AudioOnlyCommand -filename $filename -outputFilename $outputFilename -videoCodec $app.Input.VideoCodec -audioArgs $audioOnlyArgs
+                # The notes so far are about the 2-pass
+                $request.TwoPassNotes = $request.Notes
+                $request.Notes = @(Get-AudioOnlyText -kbps $audioOnlyKbps -mono $sameOrMono)
+            }
             # Same math as WhatsApp-VideoQuality in ReduceVideoQuality.ps1 (180 x 8000 = 1440000)
             $duration = Get-VideoDuration -filename $filename
             if ($duration -le 0) {
@@ -4361,17 +4479,27 @@ function Get-TranscodeRequest {
             }
             $sizeMathText = Get-SizeMathText -targetMB $options.TargetMB -seconds $duration -audioKbps ($bitrate - $videoBitrate)
             if ($videoBitrate -le 0) {
-                $request.Error = $sizeMathText
+                if ($request.AudioOnlyCommand) {
+                    $request.Kind = "TwoPass"
+                    $request.TwoPassError = $sizeMathText
+                } else {
+                    $request.Error = $sizeMathText
+                }
                 return $request
             }
-            $request.Notes += $sizeMathText
+            $twoPassNotes = @($sizeMathText)
             $commands = Get-TwoPassCommands -filename $filename -outputFilename $outputFilename -codec $codec -svt $svt -videoBitrate $videoBitrate -sizeText $request.SizeText `
                 -preset $options.Preset -pixelFormat $pixelFormat -filterAndFpsArgs $filterAndFpsArgs -audioArgs $audioArgs
             $request.Kind = "TwoPass"
             $request.Pass1Command = $commands.Pass1
             $request.Pass2Command = $commands.Pass2
             if ($commands.Note) {
-                $request.Notes += $commands.Note
+                $twoPassNotes += $commands.Note
+            }
+            if ($request.AudioOnlyCommand) {
+                $request.TwoPassNotes += $twoPassNotes
+            } else {
+                $request.Notes += $twoPassNotes
             }
         }
         "SpeedUp" {

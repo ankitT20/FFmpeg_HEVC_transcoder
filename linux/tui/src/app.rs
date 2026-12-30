@@ -435,6 +435,25 @@ impl App {
         }
     }
 
+    // WhatsApp Normal, for a video just above 180MB: the audio choice alone gets it under 180MB (audio_only_* of the probe),
+    // so the video is copied and its options are not asked
+    fn is_audio_only(&self) -> bool {
+        self.is_whatsapp_two_pass()
+            && !self.is_whatsapp_size()
+            && if self.with_audio() { !self.video_value("audio_only_kbps").is_empty() } else { self.video_value("audio_only_none") == "yes" }
+    }
+
+    fn audio_only_text(&self) -> String {
+        let way = if !self.with_audio() {
+            "Leaving out the audio".to_string()
+        } else if self.size_target_mono() {
+            "Re-encoding only the audio (Opus 64k mono)".to_string()
+        } else {
+            format!("Re-encoding only the audio (Opus {}k)", self.video_value("audio_only_kbps"))
+        };
+        format!("{} gets this video under 180MB. No video transcode is needed: the video is copied and keeps its quality, so there are no video options. To encode it anyway, choose the mode Input File Size.", way)
+    }
+
     // Untouched audio only where the video is not sped up (Reduce File Size; the WhatsApp 2-pass modes do not ask the audio)
     fn allow_untouched(&self) -> bool {
         self.tab == 0
@@ -442,6 +461,9 @@ impl App {
 
     // Lines under the video info: what the tab does, and how the audio of the 180MB 2-pass is chosen (as the Windows window)
     pub fn mode_notes(&self) -> Vec<String> {
+        if self.is_audio_only() {
+            return vec![self.audio_only_text()];
+        }
         let description = if self.is_whatsapp_detailed() {
             WHATSAPP_DETAILED_DESCRIPTION
         } else if self.is_whatsapp_size() {
@@ -536,6 +558,10 @@ impl App {
         let mut fields = vec![Field::Input, Field::Output];
         if self.tab == 2 {
             fields.push(Field::WhatsappMode);
+        }
+        if self.is_audio_only() {
+            fields.extend([Field::IncludeAudio, Field::Start]);
+            return fields;
         }
         if self.is_whatsapp_size() {
             fields.push(Field::TargetMb);
@@ -1021,6 +1047,8 @@ impl App {
     fn on_form_key(&mut self, key: KeyEvent) {
         let fields = self.visible_fields();
         let position = fields.iter().position(|field| *field == self.focus).unwrap_or(0);
+        // The selected field can be hidden after a change of the tab or the video: then the first field is selected
+        self.focus = fields[position];
         // While an encode runs, the video, the output folder and the CRF value stay as they are (choices are locked in change_choice)
         let edits_text = matches!(key.code, KeyCode::Char('b') | KeyCode::Enter) && self.focus != Field::Start;
         if self.encoding() && edits_text {

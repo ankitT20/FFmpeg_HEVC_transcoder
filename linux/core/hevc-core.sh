@@ -20,7 +20,9 @@
 #                                              speedup  = Reduce with Speed Up: faster video and audio at the chosen quality
 #                                              whatsapp = WhatsApp 180MB, see --whatsapp-mode
 #   --whatsapp-mode normal|detailed|size       default normal:
-#                                              normal   = 2-pass to exactly 180 MB (the quality option is not used)
+#                                              normal   = 2-pass to exactly 180 MB (the quality option is not used); if a
+#                                                         smaller audio alone gets the video under 180 MB, the video is copied
+#                                                         and its options are not used (size always encodes the video)
 #                                              detailed = speed-up at the chosen quality, then a 2-pass to 180 MB if the
 #                                                         sped-up video is 180 MB or more
 #                                              size     = 2-pass to exactly --target-mb MB
@@ -74,7 +76,9 @@
 #                       gpu_note (only when the NVIDIA driver is too old for this FFmpeg), ffmpeg_use=8.1 (only after
 #                       ffmpeg-use 8.1)
 #   ffmpeg-use:         note, or error
-#   probe:              duration_s, video_codec, width, height, pix_fmt, hdr, audio (yes|no), audio_codec, audio_kbps
+#   probe:              duration_s, video_codec, width, height, pix_fmt, hdr, audio (yes|no), audio_codec, audio_kbps,
+#                       audio_only_kbps (96|64 = Opus of this bitrate gets the video under 180 MB without a video encode, "" = no),
+#                       audio_only_none (yes|no, the same without audio)
 #   check-audio:        channels, duration_us, ffmpeg's -progress lines, then correlation, all_mono (yes|no),
 #                       same_left_right (yes|no), text
 #   estimate-lossless:  note, video_mb, audio_mb, output_mb, input_mb, larger_than_input (yes|no)
@@ -221,6 +225,31 @@ probe_video() {
     else
         echo "audio=no"
     fi
+    set_audio_only "$input"
+    echo "audio_only_kbps=$AUDIO_ONLY_KBPS"
+    echo "audio_only_none=$AUDIO_ONLY_NONE"
+}
+
+# Can the audio alone bring a video of 180 MB or more under 180 MB? Same rules as Get-AudioOnlyKbps on Windows.
+#   AUDIO_ONLY_KBPS = 96 or 64 (Opus, the highest that fits), "" = the video must be encoded; AUDIO_ONLY_NONE = yes if it fits without audio
+#   Only for video that phones play from MP4 as it is: 8-bit H.264, HEVC and AV1 (also 10-bit), all 4:2:0.
+#   Size = the file without its audio + the new audio with 5% reserve (Opus bitrates are an average, and MP4 needs some bytes)
+set_audio_only() {
+    local input="$1" size kbps
+    AUDIO_ONLY_KBPS=""; AUDIO_ONLY_NONE="no"
+    size="$(stat -L -c %s -- "$input")"
+    [ "$size" -ge "$SIZE_TARGET_BYTES" ] || return 0
+    case "$(stream_value v:0 codec_name "$input") $(stream_value v:0 pix_fmt "$input")" in
+        "h264 yuv420p" | "h264 yuvj420p" | "hevc yuv420p" | "hevc yuvj420p" | "hevc yuv420p10le" | "av1 yuv420p" | "av1 yuv420p10le") ;;
+        *) return 0 ;;
+    esac
+    kbps="$(audio_kbps "$input")"
+    [ "$kbps" -gt 0 ] || return 0
+    read -r AUDIO_ONLY_NONE AUDIO_ONLY_KBPS <<<"$(awk -v size="$size" -v old="$kbps" -v s="$(duration_seconds "$input")" -v limit="$SIZE_TARGET_BYTES" 'BEGIN {
+        rest = size - old * 125 * s
+        printf "%s ", (rest < limit ? "yes" : "no")
+        if (rest + 96 * 1.05 * 125 * s < limit) print 96; else if (rest + 64 * 1.05 * 125 * s < limit) print 64
+    }')"
 }
 
 # ===== Options =====
@@ -1159,6 +1188,40 @@ encode_reduce() {
     finish_encode $?
 }
 
+# WhatsApp 180MB, normal, for a video just above 180 MB: copies the video and encodes only the audio, if set_audio_only says
+# that this is enough. Returns 1 if it is not possible, failed, or the file is still not under 180 MB (then the 2-pass runs).
+encode_audio_only() {
+    local audioText="Opus" tagArgs=() exitCode
+    set_audio_only "$INPUT"
+    if [ "$OPT_AUDIO" = "none" ]; then
+        [ "$AUDIO_ONLY_NONE" = "yes" ] || return 1
+        AUDIO_ARGS=(-an)
+        echo "note=Without its audio the video is under 180 MB: the video is copied, no video transcode is needed."
+    else
+        [ -n "$AUDIO_ONLY_KBPS" ] || return 1
+        if [ "$OPT_MONO" = "yes" ] || [ "$(stream_value a:0 channels "$INPUT")" = "1" ]; then
+            set_audio_args "$INPUT" opus-64 yes
+            audioText="Opus 64k mono"
+        else
+            set_audio_args "$INPUT" "opus-$AUDIO_ONLY_KBPS" no
+            audioText="Opus ${AUDIO_ONLY_KBPS}k stereo"
+        fi
+        echo "note=Only the audio is re-encoded ($audioText), this gets the file under 180 MB: the video is copied, no video transcode is needed."
+    fi
+    [ "$(stream_value v:0 codec_name "$INPUT")" = "hevc" ] && tagArgs=(-tag:v hvc1)
+    CLEANUP_FILES+=("$OUTPUT")
+    run_ffmpeg "Audio only, the video is copied" "$(to_microseconds "$(duration_seconds "$INPUT")")" ffmpeg -hide_banner -nostdin -nostats -progress pipe:1 -n -i "$INPUT" \
+        -c:v copy "${AUDIO_ARGS[@]}" "${tagArgs[@]}" -movflags +faststart "$OUTPUT"
+    exitCode=$?
+    [ "$OPT_DRY_RUN" = "yes" ] && return 0
+    if [ "$exitCode" -eq 0 ] && [ "$(stat -c %s -- "$OUTPUT")" -lt "$SIZE_TARGET_BYTES" ]; then
+        return 0
+    fi
+    rm -f -- "$OUTPUT"
+    echo "note=The audio alone was not enough (ffmpeg exit code $exitCode, or still not under 180 MB): the video is encoded now."
+    return 1
+}
+
 # WhatsApp 180MB, normal (WhatsApp-VideoQuality on Windows): 2-pass to exactly 180 MB, CPU only; size: to exactly --target-mb MB.
 # Video kbit/s = floor(MB x 8000 / duration in whole seconds) - audio kbit/s (180 MB = 1440000 kbit). The quality option is not
 # used.
@@ -1239,6 +1302,12 @@ encode_whatsapp_detailed() {
 
 encode_video() {
     parse_options "$@"
+    set_output_path
+    echo "output=$OUTPUT"
+    trap cancel_encode INT TERM
+    if [ "$OPT_MODE" = "whatsapp" ] && [ "$OPT_WHATSAPP" = "normal" ] && encode_audio_only; then
+        finish_encode 0
+    fi
     set_hdr_mode
     set_fps
     set_resolution
@@ -1249,11 +1318,8 @@ encode_video() {
         # hvc1 = the HEVC tag Apple devices and WhatsApp need (ffmpeg's default hev1 does not play there); AV1 gets av01 by itself
         TAG_ARGS=(-tag:v hvc1)
     fi
-    set_output_path
-    echo "output=$OUTPUT"
     INPUT_ARGS=(-i "$INPUT")
     set_use_gpu
-    trap cancel_encode INT TERM
     case "$OPT_MODE" in
         reduce) encode_reduce ;;
         speedup) encode_speed_up ;;
