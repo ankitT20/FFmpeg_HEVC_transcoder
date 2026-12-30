@@ -28,7 +28,7 @@ $GUI_SHARED_FUNCTIONS = @(
     "Get-VideoDuration", "Get-FfmpegVersionText", "ConvertTo-FullVersion", "Install-OrUpdateFfmpeg", "Get-HdrType",
     "Get-CpuPixelFormat", "Get-IntelGpu", "Get-AudioBitrateKbps", "Get-AudioCodecName",
     "Get-AudioChannelCount", "Get-AudioChoiceList", "Get-AudioTypeTexts", "Get-MonoTexts", "Get-AudioChoiceRules", "Get-AudioArgs",
-    "Get-SizeTargetAudio", "Get-AudioOnlyKbps", "Get-AudioOnlyText", "Get-AudioOnlyCommand",
+    "Get-SizeTargetAudio", "Get-AudioOnlyKbps", "Get-AudioOnlyText", "Get-AudioOnlyCommand", "Get-Under180Text",
     "Get-StereoCorrelation", "Invoke-MonoCheck", "Start-MonoCheck", "Stop-MonoCheck", "Get-MonoCheckProgressText",
     "Test-GpuDecodesCodec", "Get-InputArgs", "Get-VideoFilter", "Get-VideoEncoderName", "Get-VideoTagArgs", "Get-SvtAv1Settings",
     "Get-VideoEncoderArgs", "Test-OutputHasVideo", "Get-ReduceQualityCommand",

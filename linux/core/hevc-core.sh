@@ -100,7 +100,7 @@
 
 set -u
 
-CORE_VERSION="1.0.0"
+CORE_VERSION="1.1.0"
 
 # FFmpeg installed by install.sh (static BtbN build) is used first, else the ffmpeg in PATH.
 # The folder ffmpeg-8.1 is there only if the user chose FFmpeg 8.1 (ffmpeg-use 8.1); then it goes before the others.

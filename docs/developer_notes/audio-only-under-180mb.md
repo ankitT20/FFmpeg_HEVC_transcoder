@@ -31,12 +31,17 @@ flowchart TD
 
 In text mode the check assumes "With audio"; the video that fits only without audio gets the normal questions.
 
+## The video is under 180 MB already
+
+Mode Normal shows a warning in red: try uploading the file directly. Nothing is blocked, because WhatsApp may not accept the format.
+Text: `Get-Under180Text` (Windows), `under_180_text` in `app.rs` (Linux app).
+
 ## Tests
 
 | What | Where | Result |
 |---|---|---|
-| `core_test.sh`, `merge_test.sh`, `tui_test.sh` | Linux, FFmpeg 9.1 | 165 / 165, 100 / 100, 154 / 154 |
+| `core_test.sh`, `merge_test.sh`, `tui_test.sh` | Linux, FFmpeg 9.1 | 165 / 165, 100 / 100, 157 / 157 |
 | Real HEVC file of 189785153 bytes (181.0 MB), 3:02, AAC 129k | `core_test.sh` | 187843785 bytes (179.1 MB), video frames identical |
-| Windows scripts, window logic and text mode | PowerShell 7 on Linux, controls replaced by simple objects | 104 / 104 |
+| Windows scripts, window logic and text mode | PowerShell 7 on Linux, controls replaced by simple objects | 109 / 109 |
 
-Not tested: the real window on Windows.
+In the real window on Windows a 181.2 MB file became 179.8 MB (audio only). Not tested there: the warning.

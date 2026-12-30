@@ -459,6 +459,15 @@ impl App {
         self.tab == 0
     }
 
+    // The warning for WhatsApp Normal if the video is under 180MB already (Get-Under180Text on Windows).
+    // It is shown in place of the description, so the audio note still fits on a small screen
+    fn under_180_text(&self) -> Option<String> {
+        if !self.is_whatsapp_two_pass() || self.video.is_none() || std::fs::metadata(&self.input).ok()?.len() >= 180 * 1024 * 1024 {
+            return None;
+        }
+        Some("Warning: The selected file is less than 180MB, try uploading it directly. Encoding it again is a waste of time, unless WhatsApp does not accept its format.".to_string())
+    }
+
     // Lines under the video info: what the tab does, and how the audio of the 180MB 2-pass is chosen (as the Windows window)
     pub fn mode_notes(&self) -> Vec<String> {
         if self.is_audio_only() {
@@ -473,7 +482,7 @@ impl App {
         };
         // The calculated bitrate first: on a small screen the last lines are cut off
         let mut notes = if self.is_whatsapp_size() { Vec::from_iter(self.size_math_text()) } else { Vec::new() };
-        notes.push(description.to_string());
+        notes.push(self.under_180_text().unwrap_or(description.to_string()));
         if self.is_merge() {
             notes.extend(self.merge_notes());
             return notes;

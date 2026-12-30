@@ -26,7 +26,7 @@
 # At startup FFmpeg is updated only if the installed version is older than this
 $REQUIRED_FFMPEG_VER = "9.1"
 
-$APP_VERSION = "1.0.0"
+$APP_VERSION = "1.1.0"
 $GITHUB_URL = "https://github.com/ankitT20/FFmpeg_HEVC_transcoder"
 $GUI_SCRIPT_URL = "https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/HEVCTranscoderGUI.ps1"
 $SETTINGS_FILE = Join-Path $env:APPDATA "HEVCTranscoder\settings.json"
@@ -1437,6 +1437,11 @@ function Update-OptionFields {
     } else {
         $ui.ModeDescriptionText.Text = $MODE_DESCRIPTIONS[$mode]
     }
+    $ui.Under180Text.Text = ""
+    if ($app.Input -and $mode -eq "WhatsApp" -and -not $targetSizeSelected) {
+        $ui.Under180Text.Text = Get-Under180Text -sizeBytes $app.Input.SizeBytes
+    }
+    Set-Visible $ui.Under180Text ([bool]$ui.Under180Text.Text)
     $audioOnlyKbps = Get-SelectedAudioOnlyKbps
     $audioOnly = $audioOnlyKbps -ge 0
     if ($audioOnly) {

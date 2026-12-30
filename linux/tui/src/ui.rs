@@ -254,7 +254,8 @@ fn draw_side(frame: &mut Frame, app: &App, theme: &Theme, area: Rect) {
     }
     for note in app.mode_notes() {
         lines.push(Line::from(""));
-        lines.push(Line::styled(note, Style::new().fg(theme.muted)));
+        let colour = if note.starts_with("Warning:") { theme.error } else { theme.muted };
+        lines.push(Line::styled(note, Style::new().fg(colour)));
     }
     let info = Paragraph::new(lines)
         .wrap(Wrap { trim: true })

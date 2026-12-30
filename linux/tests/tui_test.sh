@@ -249,6 +249,7 @@ tab_tests() {
     expect "WhatsApp: mode Normal by default" "Normal (2-pass to 180MB)"
     expect_not "WhatsApp: no Video quality field" "Video quality"
     expect_not "WhatsApp: no Audio list" "Audio          "
+    expect "WhatsApp: warning, the video is under 180MB already" "Warning: The selected file is"
     expect "WhatsApp: audio note" "Audio: Opus 64k mono if left and right are the"
     click_on "$START_BUTTON"
     expect "WhatsApp: done" "DONE: output file name" 120
@@ -298,6 +299,7 @@ tab_tests() {
     click_on "Mode           "
     click_on "Mode           "
     expect "WhatsApp: mode Detailed" "Detailed (choose speed up, quality and audio, then 180MB)"
+    expect_not "WhatsApp detailed: no warning" "Warning: The selected"
     expect "WhatsApp detailed: ratio field" "Speed up       2x (default)"
     expect "WhatsApp detailed: quality field" "Video quality  Good"
     expect "WhatsApp detailed: 2-pass audio note" "If the 2-pass to 180MB is needed"
@@ -340,6 +342,7 @@ tab_tests() {
     key Enter
     expect "audio only: the text" "Re-encoding only the audio (Opus" 20
     expect "audio only: Include audio is asked" "Include audio  With audio"
+    expect_not "audio only: no warning" "Warning: The selected"
     expect_not "audio only: no Codec" "Codec          "
     expect_not "audio only: no Preset" "Preset         "
     expect_not "audio only: no FPS" "FPS            "

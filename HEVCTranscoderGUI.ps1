@@ -26,7 +26,7 @@
 # At startup FFmpeg is updated only if the installed version is older than this
 $REQUIRED_FFMPEG_VER = "9.1"
 
-$APP_VERSION = "1.0.0"
+$APP_VERSION = "1.1.0"
 $GITHUB_URL = "https://github.com/ankitT20/FFmpeg_HEVC_transcoder"
 $GUI_SCRIPT_URL = "https://raw.githubusercontent.com/ankitT20/FFmpeg_HEVC_transcoder/refs/heads/main/HEVCTranscoderGUI.ps1"
 $SETTINGS_FILE = Join-Path $env:APPDATA "HEVCTranscoder\settings.json"
@@ -427,6 +427,17 @@ function Get-AudioOnlyCommand {
         $tagArgs = "-tag:v hvc1 "
     }
     return "ffmpeg -i `"$filename`" -c:v copy $audioArgs $($tagArgs)-movflags +faststart `"$outputFilename`""
+}
+
+# The warning for WhatsApp Normal if the video is under 180MB already, "" if it is not
+function Get-Under180Text {
+    param (
+        [long]$sizeBytes
+    )
+    if ($sizeBytes -ge 180MB) {
+        return ""
+    }
+    return "Warning: The selected file is less than 180MB, try uploading it directly. Encoding it again is a waste of time, unless WhatsApp does not accept its format."
 }
 
 # Left/right check of one file: how alike the left and right channels are, as one number for the whole audio track.
@@ -4070,6 +4081,11 @@ function Update-OptionFields {
     } else {
         $ui.ModeDescriptionText.Text = $MODE_DESCRIPTIONS[$mode]
     }
+    $ui.Under180Text.Text = ""
+    if ($app.Input -and $mode -eq "WhatsApp" -and -not $targetSizeSelected) {
+        $ui.Under180Text.Text = Get-Under180Text -sizeBytes $app.Input.SizeBytes
+    }
+    Set-Visible $ui.Under180Text ([bool]$ui.Under180Text.Text)
     $audioOnlyKbps = Get-SelectedAudioOnlyKbps
     $audioOnly = $audioOnlyKbps -ge 0
     if ($audioOnly) {
@@ -6120,6 +6136,7 @@ $WINDOW_XAML = @'
                 <Border Style="{StaticResource Card}">
                     <StackPanel>
                         <TextBlock Text="OPTIONS" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock Name="Under180Text" Style="{StaticResource MutedText}" Foreground="{DynamicResource ProgressBarErrorColor}" FontWeight="SemiBold" Margin="2,0,0,8" Visibility="Collapsed"/>
                         <TextBlock Name="ModeDescriptionText" Style="{StaticResource MutedText}" Margin="2,0,0,12"/>
                         <WrapPanel Name="OptionsPanel">
                             <StackPanel Name="WhatsAppModeField" Style="{StaticResource Field}">

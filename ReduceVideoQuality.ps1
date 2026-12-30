@@ -470,6 +470,17 @@ function Get-AudioOnlyText {
     return "$way gets this video under 180MB. No video transcode is needed: the video is copied and keeps its quality, so there are no video options."
 }
 
+# The warning for WhatsApp Normal if the video is under 180MB already, "" if it is not
+function Get-Under180Text {
+    param (
+        [long]$sizeBytes
+    )
+    if ($sizeBytes -ge 180MB) {
+        return ""
+    }
+    return "Warning: The selected file is less than 180MB, try uploading it directly. Encoding it again is a waste of time, unless WhatsApp does not accept its format."
+}
+
 # Copies the video, encodes only the audio
 function Get-AudioOnlyCommand {
     param (
@@ -1396,6 +1407,10 @@ function WhatsApp-VideoQuality {
         [string]$outputFilename,
         $monoCheck
     )
+    $warning = Get-Under180Text -sizeBytes (Get-Item -LiteralPath $filename).Length
+    if ($warning) {
+        Write-Host $warning -ForegroundColor Yellow
+    }
     if (Invoke-AudioOnlyEncode -filename $filename -outputFilename $outputFilename -monoCheck $monoCheck) {
         return
     }
